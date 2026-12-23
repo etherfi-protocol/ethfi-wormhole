@@ -17,8 +17,6 @@
   fuzz = { runs = 256 }
   invariant = { runs = 1000 }
   via_ir = true
-  # solc 0.8.24 with via-IR hits stack-too-deep in OFTUpgradeable.send once the OFT controls are added.
-  solc_version = "0.8.39"
 
 [rpc_endpoints]
   bsc = "${BSC_RPC_URL}"
@@ -33,12 +31,10 @@
   via_ir = true
 
 # Builds and tests the OFT controls implementations and the mint-burn adapter as they are deployed:
-# via-IR with one optimizer run keeps every contract under 24,576 bytes, and solc 0.8.39 avoids the
-# 0.8.24 via-IR stack-too-deep in OFTUpgradeable.send. The default profile still matches the live
-# 0.8.24 builds. Size check: FOUNDRY_PROFILE=oft-controls forge build --sizes src
+# via-IR with one optimizer run keeps every contract under 24,576 bytes. Same solc as the default.
+# Size check: FOUNDRY_PROFILE=oft-controls forge build --sizes src
 [profile.oft-controls]
   via_ir = true
   optimizer_runs = 1
-  solc_version = "0.8.39"
 
   # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
