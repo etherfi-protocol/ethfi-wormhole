@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache 2
-pragma solidity >=0.8.8 <0.9.0;
+pragma solidity >=0.8.22 <0.9.0;
 
 import {OFTAdapterUpgradeable} from "@layerzerolabs/oft-evm-upgradeable/contracts/oft/OFTAdapterUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import {AccessControlEnumerableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/extensions/AccessControlEnumerableUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
+import {
+    ILayerZeroEndpointV2
+} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {OFTControls} from "src/OFT/controls/OFTControls.sol";
 
 /// @title EtherfiOFTAdapterUpgradeable
 /// @notice OFTAdapter uses a deployed ERC-20 token and SafeERC20 to interact with the OFTCore contract.
 /// @dev This adapter enables cross-chain token transfers via LayerZero with pause functionality and role-based access control.
-contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable, AccessControlEnumerableUpgradeable, PausableUpgradeable {
-    /// @notice Role identifier for accounts that can pause the bridge
-    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
-    
-    /// @notice Role identifier for accounts that can unpause the bridge
-    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
+/// @dev PAUSER_ROLE, UNPAUSER_ROLE and the control roles are defined in OFTControls.
+contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable, AccessControlEnumerableUpgradeable, PausableUpgradeable, OFTControls {
+    /// @notice Rate-limit id for the cap on what all lanes together can unlock. Outside the uint32 EID
+    /// range, and not GLOBAL_STATE_ID (0).
+    uint256 public constant AGGREGATE_INBOUND_ID = 1 << 32;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor(
@@ -35,6 +38,12 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         _grantRole(DEFAULT_ADMIN_ROLE, _owner);
     }
 
+    /// @notice Makes GUARDIAN_ROLE the admin of PAUSER_ROLE, so a guardian can revoke a pauser.
+    /// @dev Call through upgradeToAndCall, or right after initialize on a new deployment.
+    function initializeV2() external reinitializer(2) {
+        _setRoleAdmin(PAUSER_ROLE, GUARDIAN_ROLE);
+    }
+
     /// @notice Internal function to handle token debits with pause check
     /// @param _from The address to debit tokens from
     /// @param _amountLD The amount to debit in local decimals
@@ -48,6 +57,7 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         uint256 _minAmountLD,
         uint32 _dstEid
     ) internal virtual override whenNotPaused returns (uint256 amountSentLD, uint256 amountReceivedLD) {
+        _checkOutbound(_dstEid, _from, _amountLD);
         return super._debit(_from, _amountLD, _minAmountLD, _dstEid);
     }
 
@@ -61,7 +71,8 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused returns (uint256 amountReceivedLD) {
-        return super._credit(_to, _amountLD, _srcEid);
+        _inflow(AGGREGATE_INBOUND_ID, _to, _amountLD);
+        return super._credit(_checkInbound(_srcEid, _to, _amountLD), _amountLD, _srcEid);
     }
 
     /// @notice Pauses the bridge, preventing debit and credit operations
@@ -82,4 +93,16 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
     function _authorizeUpgrade(
         address _newImplementation
     ) internal override onlyRole(DEFAULT_ADMIN_ROLE) {}
+
+    function _checkControlOwner() internal view override {
+        _checkOwner();
+    }
+
+    function _checkControlRole(bytes32 _role) internal view override {
+        _checkRole(_role);
+    }
+
+    function _controlEndpoint() internal view override returns (ILayerZeroEndpointV2) {
+        return endpoint;
+    }
 }

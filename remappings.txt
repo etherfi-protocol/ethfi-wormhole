@@ -7,3 +7,6 @@ lz-address-book/=lib/lz-address-book/src/
 @layerzerolabs/oapp-evm/=lib/lz-address-book/lib/devtools/packages/oapp-evm/
 @layerzerolabs/oft-evm-upgradeable/=lib/lz-address-book/lib/devtools/packages/oft-evm-upgradeable/
 @layerzerolabs/oapp-evm-upgradeable/=lib/lz-address-book/lib/devtools/packages/oapp-evm-upgradeable/
+@layerzerolabs/test-devtools-evm-foundry/=lib/lz-address-book/lib/devtools/packages/test-devtools-evm-foundry/
+@layerzerolabs/utils-evm-contracts/=node_modules/@layerzerolabs/utils-evm-contracts/
+@layerzerolabs/utils-upgradeable-evm-contracts/=node_modules/@layerzerolabs/utils-upgradeable-evm-contracts/
