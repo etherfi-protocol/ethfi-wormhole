@@ -14,7 +14,12 @@ The rollout does two things:
 
 - RPC URLs in `MAINNET_RPC_URL`, `OP_RPC`, `ARBITRUM_RPC` and `BASE_RPC`.
 - `npm ci --ignore-scripts`, for the pinned LayerZero utils packages.
-- Decisions recorded in `config.json`. An empty value is skipped and logged, never guessed.
+- Decisions recorded in `config.json`. An empty role holder, escrow or allowlist mode is skipped and
+  logged, never guessed.
+- A rate-limit entry for every peered lane (Scroll included) and, on Ethereum, for the aggregate id
+  `4294967296`. LayerZero 4.0.27 closes an id with no config, so the upgrade phase refuses to build
+  without them and sets them in the same Safe batch as the upgrade. A window of `0` means no limit in
+  that direction.
 
 Terms:
 
@@ -33,9 +38,12 @@ Terms:
    `PHASE=upgrade TARGET_CHAIN=<chain> forge script script/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>`.
 5. Propose and execute `output/oft-controls/<chain>-upgrade.json` from that chain's Safe. Do Ethereum and
    Optimism before the freeze: the freeze uses the new rate-limit setter.
-6. On each chain, build and execute the `freeze` batch the same way.
-7. Run `forge script script/oft-controls/CheckDrain.s.sol` until it reports every pathway drained.
-8. On each chain, build and execute the `switch` batch.
+6. If the builder wrote `output/oft-controls/<chain>-upgrade-guardian.json`, execute it from the
+   guardian. GUARDIAN_ROLE administers PAUSER_ROLE after the upgrade, so PAUSER_ROLE grants come from
+   the guardian, not the Safe.
+7. On each chain, build and execute the `freeze` batch the same way.
+8. Run `forge script script/oft-controls/CheckDrain.s.sol` until it reports every pathway drained.
+9. On each chain, build and execute the `switch` batch.
 
 Every batch is built from live state at the time it runs and contains only calls that change
 something. Run the builder again after a batch executes: it should report nothing to change.
@@ -52,3 +60,14 @@ something. Run the builder again after a batch executes: it should report nothin
 The Scroll adapter still peers the old Arbitrum and Base adapters. After the switch, a Scroll to Arbitrum
 or Base message reaches an adapter that can no longer mint, so it cannot execute. Before the switch, the
 Scroll Safe should either block those pathways or repoint them at the new adapters.
+
+## Blocking a pathway (runbook)
+
+The contracts have no pathway-block function. In an incident, the LayerZero delegate (the chain Safe)
+points the pathway at the endpoint's BlockedMessageLib:
+
+1. Read `blockedLibrary()` on the endpoint.
+2. From the Safe, call `endpoint.setSendLibrary(oapp, eid, blockedLibrary)` to stop sends, and
+   `endpoint.setReceiveLibrary(oapp, eid, blockedLibrary, 0)` to stop new verifications.
+3. Pause the lane with `setLanePaused(eid, true)`: packets that are already verified can still execute.
+4. To restore, set the pinned send and receive libraries back from the Safe.
