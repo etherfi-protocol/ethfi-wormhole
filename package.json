@@ -1,0 +1,8 @@
+{
+  "name": "ethfi-wormhole",
+  "private": true,
+  "dependencies": {
+    "@layerzerolabs/utils-evm-contracts": "1.2.84",
+    "@layerzerolabs/utils-upgradeable-evm-contracts": "1.2.84"
+  }
+}
