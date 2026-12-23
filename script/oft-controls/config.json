@@ -1,5 +1,5 @@
 {
-  "pauseUntilDuration": "",
+  "_rateLimits": "One entry per rate-limit id: every peered EID, and on Ethereum also the aggregate id 4294967296. All five fields are required strings: id, outboundLimit, inboundLimit, outboundWindow, inboundWindow. A window of \"0\" turns that direction off (no limit). The upgrade phase refuses to build while a peered lane or the aggregate id has no entry, because LayerZero 4.0.27 closes an unconfigured id.",
   "chains": {
     "ethereum": {
       "chainId": 1,
@@ -9,12 +9,9 @@
       "implementation": "",
       "escrow": "",
       "allowlistMode": "",
-      "aggregateInboundLimit": "",
-      "aggregateInboundWindow": "",
       "roles": {
         "pauser": "",
         "unpauser": "",
-        "pauserUntil": "",
         "blacklister": "",
         "whitelister": "",
         "messageOperator": "",
@@ -34,7 +31,6 @@
       "roles": {
         "pauser": "",
         "unpauser": "",
-        "pauserUntil": "",
         "blacklister": "",
         "whitelister": "",
         "messageOperator": "",
@@ -53,11 +49,14 @@
       "implementation": "",
       "escrow": "",
       "allowlistMode": "",
-      "lanes": [30101, 30111, 30184],
+      "lanes": [
+        30101,
+        30111,
+        30184
+      ],
       "roles": {
         "pauser": "",
         "unpauser": "",
-        "pauserUntil": "",
         "blacklister": "",
         "whitelister": "",
         "messageOperator": "",
@@ -76,11 +75,14 @@
       "implementation": "",
       "escrow": "",
       "allowlistMode": "",
-      "lanes": [30101, 30111, 30110],
+      "lanes": [
+        30101,
+        30111,
+        30110
+      ],
       "roles": {
         "pauser": "",
         "unpauser": "",
-        "pauserUntil": "",
         "blacklister": "",
         "whitelister": "",
         "messageOperator": "",

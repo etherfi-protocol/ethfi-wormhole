@@ -11,6 +11,12 @@ import {
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {IOFT, SendParam, MessagingFee} from "@layerzerolabs/oft-evm/contracts/interfaces/IOFT.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {
+    ICreditRedirect
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {OFTControls} from "src/OFT/controls/OFTControls.sol";
 import {TestMessageLib} from "test/oft-controls/mocks/TestMessageLib.sol";
 
@@ -64,19 +70,74 @@ abstract contract ControlsTestBase is Test {
         return address(new ERC1967Proxy(impl, init));
     }
 
-    /// @dev Grants every control role to its holder. `app` must expose OpenZeppelin AccessControl.
+    /// @dev Grants every control role. GUARDIAN_ROLE is PAUSER_ROLE's admin, so the guardian grants
+    /// PAUSER_ROLE. `app` must expose OpenZeppelin AccessControl.
     function _grantControlRoles(
         address app
     ) internal {
         OFTControls c = OFTControls(app);
+        bytes32 pauserRole = c.PAUSER_ROLE();
         vm.startPrank(owner);
-        _grant(app, c.PAUSER_ROLE(), pauser);
-        _grant(app, c.UNPAUSER_ROLE(), unpauser);
-        _grant(app, c.PAUSER_UNTIL_ROLE(), guardian);
         _grant(app, c.GUARDIAN_ROLE(), guardian);
+        _grant(app, c.UNPAUSER_ROLE(), unpauser);
         _grant(app, c.MESSAGE_OPERATOR_ROLE(), operator);
         _grant(app, c.NILIFIER_ROLE(), nilifier);
+        _grant(app, c.BLACKLISTER_ROLE(), blacklister);
+        _grant(app, c.WHITELISTER_ROLE(), whitelister);
         vm.stopPrank();
+        vm.prank(guardian);
+        _grant(app, pauserRole, pauser);
+    }
+
+    /// @dev Sets one lane's limits. A zero window turns both directions off, so the lane has no limit.
+    function _setLimit(
+        address app,
+        uint256 id,
+        uint96 outLimit,
+        uint96 inLimit,
+        uint32 window
+    ) internal {
+        IRateLimiter.SetRateLimitConfigParam[] memory params =
+            new IRateLimiter.SetRateLimitConfigParam[](1);
+        params[0] = IRateLimiter.SetRateLimitConfigParam(
+            id,
+            IRateLimiter.RateLimitConfig({
+                active: true,
+                outboundEnabled: window != 0,
+                inboundEnabled: window != 0,
+                netAccountingEnabled: false,
+                addressExemptionEnabled: false,
+                outboundLimit: outLimit,
+                inboundLimit: inLimit,
+                outboundWindow: window,
+                inboundWindow: window
+            })
+        );
+        vm.prank(owner);
+        OFTControls(app).setRateLimitConfigs(params);
+    }
+
+    /// @dev Configures a lane with no limit. The upgrade batch must configure every peered lane.
+    function _openLane(
+        address app,
+        uint256 id
+    ) internal {
+        _setLimit(app, id, 0, 0, 0);
+    }
+
+    function _setEscrow(
+        address app,
+        address escrow
+    ) internal {
+        vm.prank(owner);
+        OFTControls(app).setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, escrow));
+    }
+
+    function _rateLimitExceeded(
+        uint256 available,
+        uint256 requested
+    ) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(IRateLimiter.RateLimitExceeded.selector, available, requested);
     }
 
     function _grant(

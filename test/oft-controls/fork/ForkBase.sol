@@ -36,15 +36,15 @@ abstract contract ForkBase is Test {
     uint32 internal constant SCROLL_EID = 30214;
     uint256 internal constant SD_UNIT = 1e12;
 
+    uint256 internal constant AGGREGATE_INBOUND_ID = 1 << 32;
+
     // ERC-7201 slots the new code adds. They must be empty on the live proxies before the upgrade.
-    bytes32 internal constant PAUSABLE_UNTIL_SLOT =
-        0x297e298dc05105929d8ca10b807082979fcd5337ac991fc8f17dce28e407b000;
     bytes32 internal constant LANE_PAUSE_SLOT =
-        0xf5e07c24aa97361d9e28da9bb4acbbff4c757b8632cfb9a116efef5271709000;
-    bytes32 internal constant ESCROW_SLOT =
-        0xf2658147a7b10195249e4f8aa0b3228ff5a4c05adc743b486607e14ef4c5fb00;
-    bytes32 internal constant RATE_LIMIT_SLOT =
-        0x050146f76a65e640358d681290bebb001f0fa140a4f9bd93460672f0f8858200;
+        0x577f33f768867bf7be7ab5578f7e38d2935e0b65c888fda3acd8a5012107ba00;
+    bytes32 internal constant CREDIT_REDIRECT_SLOT =
+        0xb868bd7fc06fef88c81262b11fe9b85cff6f00e2736baf361fa258c33ba8cd00;
+    bytes32 internal constant RATE_LIMITER_SLOT =
+        0xfc4b3847e0649a09792d4c694ef28e20c43dde62a8b3de98eff85ccb4e1f3000;
     bytes32 internal constant ALLOWLIST_SLOT =
         0xa9f917c522fb3fd8673bbc655e92a5c1f1ee3df7bf7ad06a1821b937d0205e00;
     // OpenZeppelin namespaces the live code already uses. They must not change across the upgrade.
@@ -95,13 +95,11 @@ abstract contract ForkBase is Test {
         address impl
     ) internal pure {
         c.implementation = impl;
-        c.pauseUntilDuration = 8 hours;
         c.escrow = c.safe;
         c.allowlistMode = 1;
         c.roles = RoleHolders({
             pauser: HYPERNATIVE,
             unpauser: c.safe,
-            pauserUntil: HYPERNATIVE,
             blacklister: c.safe,
             whitelister: c.safe,
             messageOperator: c.safe,
@@ -110,19 +108,24 @@ abstract contract ForkBase is Test {
         });
     }
 
+    /// @dev One config per ETHFI peer EID other than `self` (Scroll included), plus the aggregate id
+    ///      on Ethereum. `limit` applies to both directions over 4 hours.
     function _limits(
-        uint32[2] memory eids,
-        uint256 limit,
-        uint256 floor
+        uint32 self,
+        uint96 limit
     ) internal pure returns (LaneLimit[] memory l) {
-        l = new LaneLimit[](4);
-        for (uint256 i = 0; i < 2; i++) {
-            l[2 * i] = LaneLimit(eids[i], false, limit, 4 hours, floor);
-            l[2 * i + 1] = LaneLimit(eids[i], true, limit, 4 hours, floor);
+        uint32[5] memory eids = [ETH_EID, ARB_EID, OP_EID, BASE_EID, SCROLL_EID];
+        l = new LaneLimit[](self == ETH_EID ? 5 : 4);
+        uint256 n;
+        for (uint256 i = 0; i < eids.length; i++) {
+            if (eids[i] == self) continue;
+            l[n++] = LaneLimit(eids[i], limit, limit, 4 hours, 4 hours);
         }
+        if (self == ETH_EID) l[n] = LaneLimit(AGGREGATE_INBOUND_ID, 0, 3 * limit / 2, 0, 4 hours);
     }
 
-    /// @dev Executes every call as the Safe, then checks the builder has nothing left to emit.
+    /// @dev Executes every call as the Safe, PAUSER_ROLE grants as the guardian, then checks the
+    ///      builder has nothing left to emit.
     function _executeAsSafe(
         string memory phase,
         ChainInputs memory c
@@ -130,7 +133,7 @@ abstract contract ForkBase is Test {
         UpgradeBatch.Call[] memory calls = batch.build(phase, c);
         count = calls.length;
         for (uint256 i = 0; i < calls.length; i++) {
-            vm.prank(c.safe);
+            vm.prank(calls[i].asGuardian ? c.roles.guardian : c.safe);
             (bool ok, bytes memory ret) = calls[i].target.call(calls[i].data);
             if (!ok) {
                 emit log_named_string("failed call", calls[i].note);
@@ -147,8 +150,8 @@ abstract contract ForkBase is Test {
     function _assertNamespacesEmpty(
         address proxy
     ) internal view {
-        bytes32[5] memory slots =
-            [PAUSABLE_UNTIL_SLOT, LANE_PAUSE_SLOT, ESCROW_SLOT, RATE_LIMIT_SLOT, ALLOWLIST_SLOT];
+        bytes32[4] memory slots =
+            [LANE_PAUSE_SLOT, CREDIT_REDIRECT_SLOT, RATE_LIMITER_SLOT, ALLOWLIST_SLOT];
         for (uint256 i = 0; i < slots.length; i++) {
             for (uint256 j = 0; j < 6; j++) {
                 assertEq(

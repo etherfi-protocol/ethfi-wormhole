@@ -5,7 +5,7 @@ import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interface
 import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {EtherfiMintBurnOFTAdapter} from "src/OFT/EtherfiMintBurnOFTAdapter.sol";
 import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
-import {PausableUntil} from "src/OFT/controls/PausableUntil.sol";
+import {IPause} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IPause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
@@ -47,12 +47,13 @@ contract L2MigrationForkTest is ForkBase {
         c.newAdapter = adapter;
         c.newAdapters[c.eid == ARB_EID ? 0 : 1] = adapter;
         c.newAdapters[c.eid == ARB_EID ? 1 : 0] = otherNewAdapter;
-        c.rateLimits = _limits([ETH_EID, OP_EID], 100_000 ether, 10_000 ether);
+        c.rateLimits = _limits(c.eid, 100_000 ether);
 
         assertGt(_executeAsSafe("upgrade", c), 0);
         assertEq(_tokenSnapshot(c), before, "token state changed across the upgrade");
         bytes32[] memory after_ = _loadSlots(c.token);
-        for (uint256 i = 0; i < slots.length; i++) {
+        assertEq(uint256(after_[0]), 3, "initialized version");
+        for (uint256 i = 1; i < slots.length; i++) {
             assertEq(after_[i], slots[i], "OpenZeppelin slot changed");
         }
         _assertLanesCopied(c, otherL2);
@@ -94,32 +95,43 @@ contract L2MigrationForkTest is ForkBase {
         _receive(address(fresh), OP_EID, user, 3 ether);
         assertEq(token.balanceOf(user), 4 ether);
 
-        // F12: the token's timed pause stops bridge mints and burns.
+        // F12: the token's existing pause (live PAUSER and UNPAUSER) stops bridge mints and burns.
         vm.prank(HYPERNATIVE);
-        token.pauseBridgeUntil();
-        bytes memory paused =
-            abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, token.pausedUntil());
+        token.pause();
+        bytes memory paused = abi.encodeWithSignature("EnforcedPause()");
         _expectReceiveRevert(address(fresh), ETH_EID, user, 1 ether, paused);
         _expectSendRevert(address(fresh), ETH_EID, 1 ether, paused);
-        vm.warp(token.pausedUntil() + 1);
+        vm.prank(c.safe);
+        token.unpause();
+
+        // Global pause on the adapter (LayerZero PauseBaseUpgradeable), PAUSER from the guardian bundle.
+        vm.prank(HYPERNATIVE);
+        fresh.pause();
+        _expectSendRevert(
+            address(fresh), ETH_EID, 1 ether, abi.encodeWithSelector(IPause.Paused.selector)
+        );
+        vm.prank(c.safe);
+        fresh.unpause();
         _send(address(fresh), ETH_EID, 1 ether);
 
-        // F4 on the token: a bridged credit to a blacklisted address goes to the escrow (the Safe
-        // here).
+        // F4 on the adapter: a bridged credit to a blacklisted address goes to the escrow (the Safe).
         address blocked = makeAddr("blocked");
         uint256 escrowBefore = token.balanceOf(c.safe);
         vm.prank(c.safe);
-        token.setBlacklisted(_params(blocked));
+        fresh.setBlacklisted(_params(blocked));
         _receive(address(fresh), ETH_EID, blocked, 2 ether);
         assertEq(token.balanceOf(c.safe), escrowBefore + 2 ether);
+        assertEq(token.balanceOf(blocked), 0);
 
-        // Adapter controls answer to the roles granted by the batch.
-        vm.prank(HYPERNATIVE);
-        fresh.lowerRateLimit(ETH_EID, false, 10_000 ether);
-        vm.prank(HYPERNATIVE);
-        fresh.blockPathway(OP_EID, false);
-        vm.expectRevert(Errors.LZ_NotImplemented.selector);
-        fresh.quoteSend(_sendParam(OP_EID, 1 ether), false);
+        // F11 on the token and the adapter: the guardian revokes pausers with revokeRole.
+        bytes32 pauserRole = token.PAUSER_ROLE();
+        assertEq(token.getRoleAdmin(pauserRole), token.GUARDIAN_ROLE());
+        vm.startPrank(HYPERNATIVE);
+        token.revokeRole(pauserRole, HYPERNATIVE);
+        fresh.revokeRole(pauserRole, HYPERNATIVE);
+        vm.stopPrank();
+        assertFalse(token.hasRole(pauserRole, HYPERNATIVE));
+        assertFalse(fresh.hasRole(pauserRole, HYPERNATIVE));
     }
 
     function _assertLanesCopied(

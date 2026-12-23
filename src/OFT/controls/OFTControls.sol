@@ -5,111 +5,134 @@ import {
     ILayerZeroEndpointV2,
     Origin
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
-import {ControlRoles} from "src/OFT/controls/ControlRoles.sol";
-import {LaneRateLimiter} from "src/OFT/controls/LaneRateLimiter.sol";
+import {
+    AllowlistBaseUpgradeable
+} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/allowlist/AllowlistBaseUpgradeable.sol";
+import {
+    CreditRedirectBaseUpgradeable
+} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/credit-redirect/CreditRedirectBaseUpgradeable.sol";
+import {
+    RateLimiterBaseUpgradeable
+} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/rate-limiter/RateLimiterBaseUpgradeable.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 
-interface IBlockedLibraryEndpoint {
-    function blockedLibrary() external view returns (address);
-}
-
-// The ERC-7201 storage getters use assembly, which the linter reads as an external call.
-// forge-lint: disable-start(reentrancy-events)
 /// @title OFTControls
-/// @notice Incident controls for an ETHFI OApp: lane pause, rate limits with guardian floors,
-///         role-gated channel operations on the endpoint and a guardian pathway block. Every
-///         control is off after an upgrade.
-abstract contract OFTControls is ControlRoles, LaneRateLimiter {
-    /// @notice May skip, clear and burn inbound packets.
+/// @notice Wires the LayerZero 4.0.27 allowlist, credit-redirect and rate-limiter modules into an ETHFI
+/// OApp behind the contract's own OpenZeppelin roles, plus the shared LanePause module and role-gated
+/// pass-throughs to the endpoint's skip, clear, nilify and burn.
+/// @dev Rate limits use the peer EID as the id. An id with no config is closed, so the upgrade batch sets
+/// every peered lane in the same transaction as the upgrade.
+abstract contract OFTControls is
+    AllowlistBaseUpgradeable,
+    CreditRedirectBaseUpgradeable,
+    RateLimiterBaseUpgradeable,
+    LanePause
+{
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
+    bytes32 public constant BLACKLISTER_ROLE = keccak256("BLACKLISTER_ROLE");
+    bytes32 public constant WHITELISTER_ROLE = keccak256("WHITELISTER_ROLE");
     bytes32 public constant MESSAGE_OPERATOR_ROLE = keccak256("MESSAGE_OPERATOR_ROLE");
-    /// @notice May nilify an inbound packet, which only forces DVNs to verify it again.
     bytes32 public constant NILIFIER_ROLE = keccak256("NILIFIER_ROLE");
-    /// @notice May lower a lane limit down to its floor and point a pathway at the
-    ///         BlockedMessageLib.
+    /// @notice Admin of PAUSER_ROLE, so it can revoke a compromised pauser with `revokeRole`.
     bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
 
-    /// @custom:storage-location erc7201:etherfi.storage.OFTControls.LanePause
-    struct LanePauseStorage {
-        mapping(uint32 eid => bool paused) paused;
-    }
+    error EscrowNotSet();
+    error GlobalStateNotSupported();
 
-    // keccak256(abi.encode(uint256(keccak256("etherfi.storage.OFTControls.LanePause")) - 1)) &
-    // ~bytes32(uint256(0xff))
-    bytes32 private constant LANE_PAUSE_STORAGE_LOCATION =
-        0xf5e07c24aa97361d9e28da9bb4acbbff4c757b8632cfb9a116efef5271709000;
-
-    /// @notice Pausing this EID pauses every lane. No LayerZero endpoint uses EID 0.
-    uint32 public constant ALL_LANES = 0;
-
-    event LanePauseSet(uint32 indexed eid, bool paused);
-
-    error LanePaused(uint32 eid);
+    constructor() RateLimiterBaseUpgradeable(0) {}
 
     // ---------------------------------------------------------------------------------------------
-    // Lane pause
+    // Wiring: role-gated wrappers around the LayerZero module setters
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Whether sends to and receipts from `eid` are paused, by its own flag or by
-    ///         ALL_LANES.
-    function isLanePaused(
-        uint32 eid
-    ) public view returns (bool) {
-        LanePauseStorage storage $ = _getLanePauseStorage();
-        return $.paused[eid] || $.paused[ALL_LANES];
+    /// @notice Leaving Open needs an escrow, so a credit to a blocked recipient never reaches it.
+    function setAllowlistMode(
+        AllowlistMode mode
+    ) external {
+        _checkControlOwner();
+        if (mode != AllowlistMode.Open && creditRedirectConfig().escrow == address(0)) {
+            revert EscrowNotSet();
+        }
+        _setAllowlistMode(mode);
     }
 
-    /// @notice Pauses sends to and receipts from one peer chain, or every chain with ALL_LANES,
-    ///         with PAUSER. Unpauses with UNPAUSER.
+    function setBlacklisted(
+        SetAllowlistParam[] calldata params
+    ) external {
+        _checkControlRole(BLACKLISTER_ROLE);
+        _setBlacklisted(params);
+    }
+
+    function setWhitelisted(
+        SetAllowlistParam[] calldata params
+    ) external {
+        _checkControlRole(WHITELISTER_ROLE);
+        _setWhitelisted(params);
+    }
+
+    /// @notice Sets the escrow. `allowlist` must be nonzero with the escrow; this contract always checks
+    /// its own allowlist. The escrow cannot be cleared while the mode is not Open.
+    function setCreditRedirectConfig(
+        CreditRedirectConfig calldata config
+    ) external {
+        _checkControlOwner();
+        if (config.escrow == address(0) && allowlistMode() != AllowlistMode.Open) {
+            revert EscrowNotSet();
+        }
+        _setCreditRedirectConfig(config);
+    }
+
+    function setRateLimitConfigs(
+        SetRateLimitConfigParam[] calldata params
+    ) external {
+        _checkControlOwner();
+        _setRateLimitConfigs(params);
+    }
+
+    function checkpointRateLimits(
+        uint256[] calldata ids
+    ) external {
+        _checkControlOwner();
+        _checkpointRateLimits(ids);
+    }
+
+    function setRateLimitStates(
+        SetRateLimitStateParam[] calldata params
+    ) external {
+        _checkControlOwner();
+        _setRateLimitStates(params);
+    }
+
+    function setRateLimitAddressExemptions(
+        SetRateLimitAddressExemptionParam[] calldata params
+    ) external {
+        _checkControlOwner();
+        _setRateLimitAddressExemptions(params);
+    }
+
+    /// @notice Global state would make every id, the lockbox aggregate id included, share one bucket.
+    function setRateLimitGlobalConfig(
+        RateLimitGlobalConfig memory config
+    ) external {
+        _checkControlOwner();
+        if (config.useGlobalState) revert GlobalStateNotSupported();
+        _setRateLimitGlobalConfig(config);
+    }
+
+    /// @notice Pauses sends to and receipts from one peer chain with PAUSER, unpauses with UNPAUSER.
     function setLanePaused(
         uint32 eid,
         bool paused
     ) external {
         _checkControlRole(paused ? PAUSER_ROLE : UNPAUSER_ROLE);
-        _getLanePauseStorage().paused[eid] = paused;
-        emit LanePauseSet(eid, paused);
+        _setLanePaused(eid, paused);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Rate limits
+    // Custom: endpoint channel pass-throughs
     // ---------------------------------------------------------------------------------------------
 
-    /// @notice Sets one lane's limit for one direction. `limit == 0` with `window == 0` removes the
-    ///         limit.
-    function setRateLimit(
-        uint32 eid,
-        bool inbound,
-        uint256 limit,
-        uint256 window
-    ) external {
-        _checkControlOwner();
-        _setRateLimit(eid, inbound, limit, window);
-    }
-
-    /// @notice Sets the lowest limit the guardian can lower this lane to. Zero turns guardian
-    ///         lowering off.
-    function setRateLimitFloor(
-        uint32 eid,
-        bool inbound,
-        uint256 floor
-    ) external {
-        _checkControlOwner();
-        _setRateLimitFloor(eid, inbound, floor);
-    }
-
-    /// @notice Lowers one lane limit. Raising a limit stays with the owner.
-    function lowerRateLimit(
-        uint32 eid,
-        bool inbound,
-        uint256 newLimit
-    ) external {
-        _checkControlRole(GUARDIAN_ROLE);
-        _lowerRateLimit(eid, inbound, newLimit);
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // Channel operations on the endpoint
-    // ---------------------------------------------------------------------------------------------
-
-    /// @notice Skips the next inbound nonce from `sender` on `srcEid`.
     function skip(
         uint32 srcEid,
         bytes32 sender,
@@ -119,7 +142,6 @@ abstract contract OFTControls is ControlRoles, LaneRateLimiter {
         _controlEndpoint().skip(address(this), srcEid, sender, nonce);
     }
 
-    /// @notice Clears a verified packet without delivering it.
     function clear(
         Origin calldata origin,
         bytes32 guid,
@@ -129,7 +151,6 @@ abstract contract OFTControls is ControlRoles, LaneRateLimiter {
         _controlEndpoint().clear(address(this), origin, guid, message);
     }
 
-    /// @notice Marks a packet as nil so it needs fresh DVN verification before it can execute.
     function nilify(
         uint32 srcEid,
         bytes32 sender,
@@ -140,7 +161,6 @@ abstract contract OFTControls is ControlRoles, LaneRateLimiter {
         _controlEndpoint().nilify(address(this), srcEid, sender, nonce, payloadHash);
     }
 
-    /// @notice Deletes a verified packet at or below the lazy inbound nonce.
     function burn(
         uint32 srcEid,
         bytes32 sender,
@@ -152,53 +172,42 @@ abstract contract OFTControls is ControlRoles, LaneRateLimiter {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Pathway block
-    // ---------------------------------------------------------------------------------------------
-
-    /// @notice Points one direction of one pathway at the endpoint's BlockedMessageLib. An inbound
-    ///         block has no grace period, so the old receive library stops verifying at once.
-    ///         Packets that are already verified stay executable, so pair this with a lane pause.
-    ///         Only the owner or the delegate can point the pathway back at a working library.
-    ///         Reverts with the endpoint's LZ_SameValue if the pathway is already blocked.
-    function blockPathway(
-        uint32 eid,
-        bool inbound
-    ) external {
-        _checkControlRole(GUARDIAN_ROLE);
-        ILayerZeroEndpointV2 ep = _controlEndpoint();
-        address blocked = IBlockedLibraryEndpoint(address(ep)).blockedLibrary();
-        if (inbound) ep.setReceiveLibrary(address(this), eid, blocked, 0);
-        else ep.setSendLibrary(address(this), eid, blocked);
-    }
-
-    // ---------------------------------------------------------------------------------------------
     // Hooks for the concrete _debit / _credit
     // ---------------------------------------------------------------------------------------------
 
     function _checkOutbound(
         uint32 dstEid,
+        address from,
         uint256 amountLD
     ) internal {
-        _requireNotPausedUntil();
-        if (isLanePaused(dstEid)) revert LanePaused(dstEid);
-        _checkAndUpdateOutboundRateLimit(dstEid, amountLD);
+        _requireLaneNotPaused(dstEid);
+        if (!isAllowlisted(from)) revert NotAllowlisted(from, allowlistMode());
+        _outflow(dstEid, from, amountLD);
     }
 
+    /// @return recipient `to`, or the escrow when `to` is blocked.
     function _checkInbound(
         uint32 srcEid,
+        address to,
         uint256 amountLD
-    ) internal {
-        _requireNotPausedUntil();
-        if (isLanePaused(srcEid)) revert LanePaused(srcEid);
-        _checkAndUpdateInboundRateLimit(srcEid, amountLD);
+    ) internal returns (address) {
+        _requireLaneNotPaused(srcEid);
+        _inflow(srcEid, to, amountLD);
+        return _redirectCredit(to, amountLD);
     }
+
+    /// @dev Credit redirect reads this contract's own allowlist, never an external one.
+    function _isAllowlisted(
+        address user
+    ) internal view override returns (bool) {
+        return isAllowlisted(user);
+    }
+
+    function _checkControlOwner() internal view virtual;
+
+    function _checkControlRole(
+        bytes32 role
+    ) internal view virtual;
 
     function _controlEndpoint() internal view virtual returns (ILayerZeroEndpointV2);
-
-    function _getLanePauseStorage() private pure returns (LanePauseStorage storage $) {
-        assembly ("memory-safe") {
-            $.slot := LANE_PAUSE_STORAGE_LOCATION
-        }
-    }
 }
-// forge-lint: disable-end(reentrancy-events)

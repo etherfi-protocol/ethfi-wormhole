@@ -3,8 +3,10 @@ pragma solidity ^0.8.24;
 
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {OFTUpgradeable} from "src/OFT/OFTUpgradeable.sol";
-import {OFTControls} from "src/OFT/controls/OFTControls.sol";
-import {LaneRateLimiter} from "src/OFT/controls/LaneRateLimiter.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
@@ -22,7 +24,7 @@ contract OptimismForkTest is ForkBase {
         _assertNamespacesEmpty(OFT_ADDRESS);
         (address impl,) = deployer.deploy(c);
         _decide(c, impl);
-        c.rateLimits = _limits([ETH_EID, ARB_EID], 100_000 ether, 10_000 ether);
+        c.rateLimits = _limits(OP_EID, 100_000 ether);
         assertGt(_executeAsSafe("upgrade", c), 0);
 
         assertEq(_snapshot(c.safe), before, "state changed across the upgrade");
@@ -31,7 +33,8 @@ contract OptimismForkTest is ForkBase {
         assertEq(after_[9], slots[9], "ERC20 slot changed");
         assertEq(uint256(after_[0]), 2, "initialized version");
         assertTrue(oft.hasRole(bytes32(0), c.safe));
-        assertTrue(oft.hasRole(oft.PAUSER_ROLE(), HYPERNATIVE));
+        assertTrue(oft.hasRole(oft.PAUSER_ROLE(), HYPERNATIVE)); // granted by the guardian bundle
+        assertEq(oft.getRoleAdmin(oft.PAUSER_ROLE()), oft.GUARDIAN_ROLE());
 
         deal(OFT_ADDRESS, user, 1_000 ether);
         _send(OFT_ADDRESS, ETH_EID, 10 ether);
@@ -45,6 +48,7 @@ contract OptimismForkTest is ForkBase {
         ChainInputs memory c = _config("optimism");
         (address impl,) = deployer.deploy(c);
         _decide(c, impl);
+        c.rateLimits = _limits(OP_EID, 100_000 ether);
         _executeAsSafe("upgrade", c);
         c.newAdapters[0] = makeAddr("newArbitrumAdapter");
         c.newAdapters[1] = makeAddr("newBaseAdapter");
@@ -54,12 +58,12 @@ contract OptimismForkTest is ForkBase {
             OFT_ADDRESS,
             BASE_EID,
             1 ether,
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector)
+            abi.encodeWithSelector(IRateLimiter.RateLimitExceeded.selector, 0, 1 ether)
         );
         _receive(OFT_ADDRESS, BASE_EID, user, 1 ether);
         assertGt(_executeAsSafe("switch", c), 0);
         assertEq(oft.peers(BASE_EID), bytes32(uint256(uint160(c.newAdapters[1]))));
-        assertEq(oft.rateLimit(BASE_EID, false).window, 0, "limit not removed");
+        assertEq(oft.rateLimits(BASE_EID).outboundLimit, 100_000 ether, "limit not restored");
         _send(OFT_ADDRESS, BASE_EID, 1 ether);
     }
 
@@ -70,36 +74,44 @@ contract OptimismForkTest is ForkBase {
         deal(OFT_ADDRESS, blocked, 50 ether);
         vm.prank(c.safe);
         oft.setBlacklisted(_params(blocked));
-        bytes memory err = abi.encodeWithSelector(
-            IAllowlist.NotAllowlisted.selector, blocked, IAllowlist.AllowlistMode.Blacklist
+        _expectSendRevertFrom(
+            blocked,
+            ARB_EID,
+            abi.encodeWithSelector(
+                IAllowlist.NotAllowlisted.selector, blocked, IAllowlist.AllowlistMode.Blacklist
+            )
         );
-        vm.expectRevert(err);
-        vm.prank(blocked);
-        oft.transfer(user, 1 ether);
         uint256 safeBefore = oft.balanceOf(c.safe);
-        vm.prank(c.safe);
-        oft.recoverFunds(blocked, c.safe, 50 ether);
-        assertEq(oft.balanceOf(c.safe), safeBefore + 50 ether);
-
         _receive(OFT_ADDRESS, ETH_EID, blocked, 2 ether);
-        assertEq(oft.balanceOf(c.safe), safeBefore + 52 ether, "credit not escrowed");
+        assertEq(oft.balanceOf(c.safe), safeBefore + 2 ether, "credit not escrowed");
 
-        uint32 allLanes = oft.ALL_LANES();
         vm.prank(HYPERNATIVE);
-        oft.setLanePaused(allLanes, true);
+        oft.setLanePaused(ARB_EID, true);
         _expectSendRevert(
             OFT_ADDRESS,
             ARB_EID,
             1 ether,
-            abi.encodeWithSelector(OFTControls.LanePaused.selector, ARB_EID)
+            abi.encodeWithSelector(LanePause.LanePaused.selector, ARB_EID)
         );
         vm.prank(c.safe);
-        oft.setLanePaused(allLanes, false);
+        oft.setLanePaused(ARB_EID, false);
 
+        // F11: the guardian revokes the pauser with the standard revokeRole.
+        bytes32 pauserRole = oft.PAUSER_ROLE();
         vm.prank(HYPERNATIVE);
-        oft.blockPathway(ARB_EID, false);
-        vm.expectRevert();
-        oft.quoteSend(_sendParam(ARB_EID, 1 ether), false);
+        oft.revokeRole(pauserRole, HYPERNATIVE);
+        assertFalse(oft.hasRole(pauserRole, HYPERNATIVE));
+    }
+
+    function _expectSendRevertFrom(
+        address from,
+        uint32 dstEid,
+        bytes memory err
+    ) private {
+        address saved = user;
+        user = from;
+        _expectSendRevert(OFT_ADDRESS, dstEid, 1 ether, err);
+        user = saved;
     }
 
     function _snapshot(

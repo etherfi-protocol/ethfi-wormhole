@@ -11,6 +11,12 @@ import {
 import {
     EnforcedOptionParam
 } from "@layerzerolabs/oapp-evm/contracts/oapp/interfaces/IOAppOptionsType3.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {
+    RateLimiterUtils
+} from "@layerzerolabs/utils-upgradeable-evm-contracts/contracts/rate-limiter/libs/RateLimiterUtils.sol";
 import {GnosisHelpers} from "script/utils/GnosisHelpers.sol";
 import {
     ChainInputs,
@@ -56,52 +62,47 @@ struct ExecutorConfig {
     address executor;
 }
 
-struct RateLimitView {
-    uint256 amountInFlight;
-    uint256 lastUpdated;
-    uint256 limit;
-    uint256 window;
-    uint256 floor;
-}
-
 /// @notice Builds the Safe batches for the ETHFI OFT controls rollout from live state. Every call
 ///         is checked against the chain first and only emitted when it changes something. Undecided
-///         config values (empty in script/oft-controls/config.json) are skipped and logged.
+///         role holders, escrow and allowlist mode (empty in config.json) are skipped and logged.
+///         Rate limits are required: LayerZero 4.0.27 closes an id with no config, so the upgrade
+///         phase refuses to build until every peered lane (and the Ethereum aggregate id) has an
+///         entry, and sets them in the same batch as the upgrade.
 ///
 /// Phases, in order, each run on its chain once the previous phase has executed everywhere:
-/// - upgrade: upgrade the lockbox, the OP OFT and the L2 tokens; configure their controls; on
-///   Arbitrum and Base also configure the new mint-burn adapter as a copy of the old one's lanes
-///   (peers, libraries, ULN and executor configs, enforced options) plus its controls. Nothing
-///   moves to the new adapter yet.
+/// - upgrade: upgrade the lockbox, the OP OFT and the L2 tokens (with the reinitializer that makes
+///   GUARDIAN_ROLE the admin of PAUSER_ROLE); configure roles, escrow, rate limits and allowlist
+///   mode; on Arbitrum and Base also configure the new mint-burn adapter as a copy of the old one's
+///   lanes (peers, libraries, ULN and executor configs, enforced options) plus its controls.
 /// - freeze: stop every send into or out of the old L2 adapters. Ethereum and Optimism close the
 ///   outbound limit to Arbitrum and Base; Arbitrum and Base point the old adapter's send libraries
 ///   at the endpoint's BlockedMessageLib (the Safe is the old adapter's delegate). Inbound delivery
-///   stays open so in-flight messages land. Run CheckDrain.s.sol until every pathway is empty
-///   before the next phase.
+///   stays open so in-flight messages land. Run CheckDrain.s.sol until every pathway is empty.
 /// - switch: make the new adapter the token minter on Arbitrum and Base; on Ethereum and Optimism
-///   repoint the Arbitrum and Base peers at the new adapters and restore the outbound limit from
-///   the config.
+///   repoint the Arbitrum and Base peers at the new adapters and restore the outbound limit.
 ///
 /// PHASE=upgrade TARGET_CHAIN=ethereum forge script script/oft-controls/UpgradeBatch.s.sol
 /// --rpc-url <rpc>
 ///
-/// Writes output/oft-controls/<chain>-<phase>.json for the Safe Transaction Builder. No
-/// --broadcast.
+/// Writes output/oft-controls/<chain>-<phase>.json for the chain Safe and, when there are PAUSER_ROLE
+/// grants, <chain>-<phase>-guardian.json for the guardian: GUARDIAN_ROLE administers PAUSER_ROLE.
+/// No --broadcast.
 contract UpgradeBatch is ControlsConfig, GnosisHelpers {
     struct Call {
         address target;
         bytes data;
         string note;
+        bool asGuardian;
     }
 
     uint32 internal constant SCROLL_EID = 30214;
     uint32 internal constant CONFIG_TYPE_EXECUTOR = 1;
     uint32 internal constant CONFIG_TYPE_ULN = 2;
-    /// @dev A one-second window with a zero limit: the lane is closed, and restoring it is one
-    ///      call.
-    uint256 internal constant CLOSED_WINDOW = 1;
+    uint256 internal constant AGGREGATE_INBOUND_ID = 1 << 32;
     bytes32 internal constant IMPLEMENTATION_SLOT =
         0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+    bytes32 internal constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    bytes32 internal constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
 
     Call[] internal calls;
 
@@ -116,7 +117,9 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
             return;
         }
         vm.createDir("output/oft-controls", true);
-        _write(string.concat("output/oft-controls/", c.name, "-", phase, ".json"), c, out);
+        string memory base = string.concat("output/oft-controls/", c.name, "-", phase);
+        _write(string.concat(base, ".json"), c.chainId, c.safe, out, false);
+        _write(string.concat(base, "-guardian.json"), c.chainId, c.roles.guardian, out, true);
     }
 
     /// @notice Returns the calls for one phase on the current fork. Public so fork tests run the
@@ -146,31 +149,33 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         ChainInputs memory c
     ) internal {
         if (c.token != address(0)) {
-            _upgradeProxy(c.token, c.implementation, "");
-            _tokenControls(c);
+            _upgradeProxy(c.token, c.implementation, _guardianInit(c.token, "initializeV3()"));
+            _grantRoles(c.token, c.roles, false);
             _adapterSetup(c);
             return;
         }
-        bytes memory init;
-        if (c.eid == OPTIMISM_EID && !_hasRole(c.oapp, bytes32(0), c.safe)) {
-            init = abi.encodeWithSignature("initializeV2()");
-        }
+        bytes memory init = c.eid == OPTIMISM_EID
+            ? (_hasRole(c.oapp, bytes32(0), c.safe)
+                    ? bytes("")
+                    : abi.encodeWithSignature("initializeV2()"))
+            : _guardianInit(c.oapp, "initializeV2()");
         _upgradeProxy(c.oapp, c.implementation, init);
-        _grantRoles(c.oapp, c.roles, true, true);
-        _pauseDuration(c.oapp, c.pauseUntilDuration);
+        _grantRoles(c.oapp, c.roles, true);
         _escrow(c.oapp, c.escrow);
+        _requireLimits(c, c.oapp, _peeredEids(c.oapp));
         _rateLimits(c.oapp, c.rateLimits);
-        if (c.eid == ETHEREUM_EID) _aggregate(c);
         _allowlistMode(c.oapp, c.allowlistMode);
     }
 
-    function _tokenControls(
-        ChainInputs memory c
-    ) internal {
-        _grantRoles(c.token, c.roles, true, false);
-        _pauseDuration(c.token, c.pauseUntilDuration);
-        _escrow(c.token, c.escrow);
-        _allowlistMode(c.token, c.allowlistMode);
+    /// @dev The reinitializer that makes GUARDIAN_ROLE the admin of PAUSER_ROLE, unless it already is.
+    function _guardianInit(
+        address app,
+        string memory signature
+    ) internal view returns (bytes memory) {
+        (bool ok, bytes memory ret) =
+            app.staticcall(abi.encodeWithSignature("getRoleAdmin(bytes32)", PAUSER_ROLE));
+        if (ok && ret.length == 32 && abi.decode(ret, (bytes32)) == GUARDIAN_ROLE) return "";
+        return abi.encodeWithSignature(signature);
     }
 
     function _adapterSetup(
@@ -190,12 +195,13 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
             _copyLane(c, c.lanes[i]);
         }
         _copyEnforcedOptions(c);
-        _grantRoles(c.newAdapter, c.roles, false, true);
-        _pauseDuration(c.newAdapter, c.pauseUntilDuration);
+        _grantRoles(c.newAdapter, c.roles, true);
+        _escrow(c.newAdapter, c.escrow);
+        _requireLimits(c, c.newAdapter, c.lanes);
         _rateLimits(c.newAdapter, c.rateLimits);
+        _allowlistMode(c.newAdapter, c.allowlistMode);
     }
 
-    /// @dev Peer, libraries and raw (app-level) ULN and executor configs for one lane.
     function _copyLane(
         ChainInputs memory c,
         uint32 eid
@@ -334,22 +340,16 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         }
         uint32[2] memory l2s = [ARBITRUM_EID, BASE_EID];
         for (uint256 i = 0; i < l2s.length; i++) {
-            RateLimitView memory current = _rateLimitOf(c.oapp, l2s[i], false);
-            if (current.limit == 0 && current.window != 0) continue; // already closed
-            (bool found, LaneLimit memory target) = _configLimit(c, l2s[i], false);
-            bool matches = found
-                ? current.limit == target.limit && current.window == target.window
-                : current.window == 0;
+            LaneLimit memory target = _configLimit(c, l2s[i]);
+            IRateLimiter.RateLimitConfig memory closed = _config(target);
+            closed.outboundEnabled = true;
+            closed.outboundLimit = 0;
+            if (_matches(c.oapp, l2s[i], closed)) continue;
             require(
-                matches, "live outbound limit differs from the config: switch could not restore it"
+                _matches(c.oapp, l2s[i], _config(target)),
+                "live rate limit differs from the config: switch could not restore it"
             );
-            _push(
-                c.oapp,
-                abi.encodeWithSignature(
-                    "setRateLimit(uint32,bool,uint256,uint256)", l2s[i], false, 0, CLOSED_WINDOW
-                ),
-                _note("close outbound lane", l2s[i])
-            );
+            _pushLimits(c.oapp, l2s[i], closed, _note("close outbound lane", l2s[i]));
         }
     }
 
@@ -411,22 +411,9 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
                     _note("setPeer", l2s[i])
                 );
             }
-            (bool found, LaneLimit memory target) = _configLimit(c, l2s[i], false);
-            RateLimitView memory current = _rateLimitOf(c.oapp, l2s[i], false);
-            if (current.limit != target.limit || current.window != target.window) {
-                _push(
-                    c.oapp,
-                    abi.encodeWithSignature(
-                        "setRateLimit(uint32,bool,uint256,uint256)",
-                        l2s[i],
-                        false,
-                        target.limit,
-                        target.window
-                    ),
-                    found
-                        ? _note("restore outbound limit", l2s[i])
-                        : _note("remove outbound limit", l2s[i])
-                );
+            IRateLimiter.RateLimitConfig memory target = _config(_configLimit(c, l2s[i]));
+            if (!_matches(c.oapp, l2s[i], target)) {
+                _pushLimits(c.oapp, l2s[i], target, _note("restore outbound limit", l2s[i]));
             }
         }
     }
@@ -434,6 +421,166 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
     // ---------------------------------------------------------------------------------------------
     // shared builders
     // ---------------------------------------------------------------------------------------------
+
+    /// @dev PAUSER_ROLE grants go to the guardian bundle: GUARDIAN_ROLE administers PAUSER_ROLE.
+    function _grantRoles(
+        address app,
+        RoleHolders memory r,
+        bool oapp
+    ) internal {
+        _grant(app, "GUARDIAN_ROLE", r.guardian, false);
+        _grant(app, "UNPAUSER_ROLE", r.unpauser, false);
+        if (oapp) {
+            _grant(app, "BLACKLISTER_ROLE", r.blacklister, false);
+            _grant(app, "WHITELISTER_ROLE", r.whitelister, false);
+            _grant(app, "MESSAGE_OPERATOR_ROLE", r.messageOperator, false);
+            _grant(app, "NILIFIER_ROLE", r.nilifier, false);
+        }
+        _grant(app, "PAUSER_ROLE", r.pauser, true);
+    }
+
+    function _grant(
+        address app,
+        string memory role,
+        address holder,
+        bool asGuardian
+    ) internal {
+        if (holder == address(0)) {
+            console.log("SKIP %s on %s: holder not set", role, app);
+            return;
+        }
+        bytes32 id = keccak256(bytes(role));
+        if (_hasRole(app, id, holder)) return;
+        calls.push(
+            Call(
+                app,
+                abi.encodeWithSignature("grantRole(bytes32,address)", id, holder),
+                string.concat("grant ", role, asGuardian ? " (guardian bundle)" : ""),
+                asGuardian
+            )
+        );
+    }
+
+    function _escrow(
+        address app,
+        address escrow
+    ) internal {
+        if (escrow == address(0)) {
+            console.log("SKIP setCreditRedirectConfig on %s: escrow not set", app);
+            return;
+        }
+        (bool ok, bytes memory ret) =
+            app.staticcall(abi.encodeWithSignature("creditRedirectConfig()"));
+        if (ok && ret.length == 64) {
+            (address allowlist, address current) = abi.decode(ret, (address, address));
+            if (allowlist == app && current == escrow) return;
+        }
+        _push(
+            app,
+            abi.encodeWithSignature("setCreditRedirectConfig((address,address))", app, escrow),
+            "setCreditRedirectConfig"
+        );
+    }
+
+    /// @dev Reverts unless every id the app will use has a config entry. LayerZero 4.0.27 closes an
+    ///      id with no config, so a missing entry would stop that lane at the upgrade.
+    function _requireLimits(
+        ChainInputs memory c,
+        address app,
+        uint32[] memory eids
+    ) internal pure {
+        for (uint256 i = 0; i < eids.length; i++) {
+            _configLimit(c, eids[i]);
+        }
+        if (app == c.oapp && c.eid == ETHEREUM_EID) _configLimit(c, AGGREGATE_INBOUND_ID);
+    }
+
+    function _rateLimits(
+        address app,
+        LaneLimit[] memory limits
+    ) internal {
+        for (uint256 i = 0; i < limits.length; i++) {
+            IRateLimiter.RateLimitConfig memory target = _config(limits[i]);
+            if (_matches(app, limits[i].id, target)) continue;
+            _pushLimits(app, limits[i].id, target, _note("setRateLimitConfigs", limits[i].id));
+        }
+    }
+
+    function _pushLimits(
+        address app,
+        uint256 id,
+        IRateLimiter.RateLimitConfig memory config,
+        string memory note
+    ) internal {
+        IRateLimiter.SetRateLimitConfigParam[] memory params =
+            new IRateLimiter.SetRateLimitConfigParam[](1);
+        params[0] = IRateLimiter.SetRateLimitConfigParam(id, config);
+        _push(app, abi.encodeCall(IRateLimiter.setRateLimitConfigs, (params)), note);
+    }
+
+    /// @dev A zero window turns that direction off (no limit).
+    function _config(
+        LaneLimit memory l
+    ) internal pure returns (IRateLimiter.RateLimitConfig memory) {
+        return IRateLimiter.RateLimitConfig({
+            active: true,
+            outboundEnabled: l.outboundWindow != 0,
+            inboundEnabled: l.inboundWindow != 0,
+            netAccountingEnabled: false,
+            addressExemptionEnabled: false,
+            outboundLimit: l.outboundLimit,
+            inboundLimit: l.inboundLimit,
+            outboundWindow: l.outboundWindow,
+            inboundWindow: l.inboundWindow
+        });
+    }
+
+    /// @dev Reads before the upgrade fail and return false, so the call is emitted.
+    function _matches(
+        address app,
+        uint256 id,
+        IRateLimiter.RateLimitConfig memory target
+    ) internal view returns (bool) {
+        (bool ok, bytes memory ret) = app.staticcall(abi.encodeCall(IRateLimiter.rateLimits, (id)));
+        if (!ok || ret.length != 256) return false;
+        IRateLimiter.RateLimit memory live = abi.decode(ret, (IRateLimiter.RateLimit));
+        uint24 bitmap = RateLimiterUtils.encodeConfigBitmap(
+            target.active,
+            target.outboundEnabled,
+            target.inboundEnabled,
+            target.netAccountingEnabled,
+            target.addressExemptionEnabled
+        );
+        return live.configBitmap == bitmap && live.outboundLimit == target.outboundLimit
+            && live.inboundLimit == target.inboundLimit
+            && live.outboundWindow == target.outboundWindow
+            && live.inboundWindow == target.inboundWindow;
+    }
+
+    function _configLimit(
+        ChainInputs memory c,
+        uint256 id
+    ) internal pure returns (LaneLimit memory) {
+        for (uint256 i = 0; i < c.rateLimits.length; i++) {
+            if (c.rateLimits[i].id == id) return c.rateLimits[i];
+        }
+        revert(string.concat("config.json has no rate limit for id ", vm.toString(id)));
+    }
+
+    function _peeredEids(
+        address app
+    ) internal view returns (uint32[] memory out) {
+        uint32[5] memory known = [ETHEREUM_EID, ARBITRUM_EID, OPTIMISM_EID, BASE_EID, SCROLL_EID];
+        uint32[] memory tmp = new uint32[](known.length);
+        uint256 n;
+        for (uint256 i = 0; i < known.length; i++) {
+            if (IControlsApp(app).peers(known[i]) != bytes32(0)) tmp[n++] = known[i];
+        }
+        out = new uint32[](n);
+        for (uint256 i = 0; i < n; i++) {
+            out[i] = tmp[i];
+        }
+    }
 
     function _upgradeProxy(
         address proxy,
@@ -453,74 +600,6 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         );
     }
 
-    function _grantRoles(
-        address app,
-        RoleHolders memory r,
-        bool allowlist,
-        bool oapp
-    ) internal {
-        _grant(app, "PAUSER_ROLE", r.pauser);
-        _grant(app, "UNPAUSER_ROLE", r.unpauser);
-        _grant(app, "PAUSER_UNTIL_ROLE", r.pauserUntil);
-        if (allowlist) {
-            _grant(app, "BLACKLISTER_ROLE", r.blacklister);
-            _grant(app, "WHITELISTER_ROLE", r.whitelister);
-        }
-        if (oapp) {
-            _grant(app, "MESSAGE_OPERATOR_ROLE", r.messageOperator);
-            _grant(app, "NILIFIER_ROLE", r.nilifier);
-            _grant(app, "GUARDIAN_ROLE", r.guardian);
-        }
-    }
-
-    function _grant(
-        address app,
-        string memory role,
-        address holder
-    ) internal {
-        if (holder == address(0)) {
-            console.log("SKIP %s on %s: holder not set", role, app);
-            return;
-        }
-        bytes32 id = keccak256(bytes(role));
-        if (_hasRole(app, id, holder)) return;
-        _push(
-            app,
-            abi.encodeWithSignature("grantRole(bytes32,address)", id, holder),
-            string.concat("grant ", role)
-        );
-    }
-
-    function _pauseDuration(
-        address app,
-        uint256 duration
-    ) internal {
-        if (duration == 0) {
-            console.log("SKIP setPauseUntilDuration on %s: not set", app);
-            return;
-        }
-        if (_readUint(app, abi.encodeWithSignature("pauseUntilDuration()")) == duration) return;
-        _push(
-            app,
-            abi.encodeWithSignature("setPauseUntilDuration(uint256)", duration),
-            "setPauseUntilDuration"
-        );
-    }
-
-    function _escrow(
-        address app,
-        address escrow
-    ) internal {
-        if (escrow == address(0)) {
-            console.log("SKIP setEscrow on %s: not set", app);
-            return;
-        }
-        if (address(uint160(_readUint(app, abi.encodeWithSignature("escrow()")))) == escrow) {
-            return;
-        }
-        _push(app, abi.encodeWithSignature("setEscrow(address)", escrow), "setEscrow");
-    }
-
     function _allowlistMode(
         address app,
         uint8 mode
@@ -532,90 +611,6 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         require(mode <= 2, "allowlistMode must be 1 (Blacklist) or 2 (Whitelist)");
         if (_readUint(app, abi.encodeWithSignature("allowlistMode()")) == mode) return;
         _push(app, abi.encodeWithSignature("setAllowlistMode(uint8)", mode), "setAllowlistMode");
-    }
-
-    function _rateLimits(
-        address app,
-        LaneLimit[] memory limits
-    ) internal {
-        for (uint256 i = 0; i < limits.length; i++) {
-            LaneLimit memory l = limits[i];
-            RateLimitView memory current = _rateLimitOf(app, l.eid, l.inbound);
-            if (current.limit != l.limit || current.window != l.window) {
-                _push(
-                    app,
-                    abi.encodeWithSignature(
-                        "setRateLimit(uint32,bool,uint256,uint256)",
-                        l.eid,
-                        l.inbound,
-                        l.limit,
-                        l.window
-                    ),
-                    _note(l.inbound ? "setRateLimit inbound" : "setRateLimit outbound", l.eid)
-                );
-            }
-            if (current.floor != l.floor) {
-                _push(
-                    app,
-                    abi.encodeWithSignature(
-                        "setRateLimitFloor(uint32,bool,uint256)", l.eid, l.inbound, l.floor
-                    ),
-                    _note(
-                        l.inbound ? "setRateLimitFloor inbound" : "setRateLimitFloor outbound",
-                        l.eid
-                    )
-                );
-            }
-        }
-    }
-
-    function _aggregate(
-        ChainInputs memory c
-    ) internal {
-        if (!c.hasAggregate) {
-            console.log("SKIP setAggregateInboundRateLimit: not set");
-            return;
-        }
-        (bool ok, bytes memory ret) =
-            c.oapp.staticcall(abi.encodeWithSignature("aggregateInboundRateLimit()"));
-        if (ok && ret.length >= 160) {
-            RateLimitView memory current = abi.decode(ret, (RateLimitView));
-            if (current.limit == c.aggregateLimit && current.window == c.aggregateWindow) return;
-        }
-        _push(
-            c.oapp,
-            abi.encodeWithSignature(
-                "setAggregateInboundRateLimit(uint256,uint256)", c.aggregateLimit, c.aggregateWindow
-            ),
-            "setAggregateInboundRateLimit"
-        );
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // live reads
-    // ---------------------------------------------------------------------------------------------
-
-    /// @dev Reads before the upgrade fail, so they return zero and the call is emitted.
-    function _rateLimitOf(
-        address app,
-        uint32 eid,
-        bool inbound
-    ) internal view returns (RateLimitView memory r) {
-        (bool ok, bytes memory ret) =
-            app.staticcall(abi.encodeWithSignature("rateLimit(uint32,bool)", eid, inbound));
-        if (ok && ret.length >= 160) r = abi.decode(ret, (RateLimitView));
-    }
-
-    function _configLimit(
-        ChainInputs memory c,
-        uint32 eid,
-        bool inbound
-    ) internal pure returns (bool found, LaneLimit memory l) {
-        for (uint256 i = 0; i < c.rateLimits.length; i++) {
-            if (c.rateLimits[i].eid == eid && c.rateLimits[i].inbound == inbound) {
-                return (true, c.rateLimits[i]);
-            }
-        }
     }
 
     function _hasRole(
@@ -671,6 +666,13 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         }
     }
 
+    function _note(
+        string memory what,
+        uint256 id
+    ) internal pure returns (string memory) {
+        return string.concat(what, " ", vm.toString(id));
+    }
+
     // ---------------------------------------------------------------------------------------------
     // output
     // ---------------------------------------------------------------------------------------------
@@ -680,31 +682,35 @@ contract UpgradeBatch is ControlsConfig, GnosisHelpers {
         bytes memory data,
         string memory note
     ) internal {
-        calls.push(Call(target, data, note));
-    }
-
-    function _note(
-        string memory what,
-        uint32 eid
-    ) internal pure returns (string memory) {
-        return string.concat(what, " ", vm.toString(uint256(eid)));
+        calls.push(Call(target, data, note, false));
     }
 
     function _write(
         string memory file,
-        ChainInputs memory c,
-        Call[] memory out
+        uint256 chainId,
+        address signer,
+        Call[] memory out,
+        bool asGuardian
     ) internal {
-        string memory json = _getGnosisHeader(vm.toString(c.chainId), addressToHex(c.safe));
+        uint256 n;
         for (uint256 i = 0; i < out.length; i++) {
+            if (out[i].asGuardian == asGuardian) n++;
+        }
+        if (n == 0) return;
+        require(signer != address(0), "guardian not set for the guardian bundle");
+        string memory json = _getGnosisHeader(vm.toString(chainId), addressToHex(signer));
+        uint256 written;
+        for (uint256 i = 0; i < out.length; i++) {
+            if (out[i].asGuardian != asGuardian) continue;
+            written++;
             json = string.concat(
                 json,
                 _getGnosisTransaction(
-                    addressToHex(out[i].target), iToHex(out[i].data), "0", i == out.length - 1
+                    addressToHex(out[i].target), iToHex(out[i].data), "0", written == n
                 )
             );
         }
         vm.writeFile(file, json);
-        console.log("Wrote %s (%s calls, Safe %s)", file, out.length, c.safe);
+        console.log("Wrote %s (%s calls, signer %s)", file, n, signer);
     }
 }

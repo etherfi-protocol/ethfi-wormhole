@@ -7,9 +7,10 @@ import {
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {EtherfiOFTAdapterUpgradeable} from "src/OFT/EtherfiOFTAdapterUpgradeable.sol";
-import {OFTControls} from "src/OFT/controls/OFTControls.sol";
-import {LaneRateLimiter} from "src/OFT/controls/LaneRateLimiter.sol";
-import {PausableUntil} from "src/OFT/controls/PausableUntil.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
@@ -27,10 +28,11 @@ contract EthereumForkTest is ForkBase {
         _exercisePauses(c);
         _exerciseAllowlistAndLimits(c);
         _exerciseChannelOps(c);
-        _exercisePathwayBlock(c);
-        vm.prank(c.safe);
-        lockbox.revokePauser(HYPERNATIVE);
-        assertFalse(lockbox.hasRole(lockbox.PAUSER_ROLE(), HYPERNATIVE));
+        // F11: the guardian revokes a pauser with the standard revokeRole.
+        bytes32 pauserRole = lockbox.PAUSER_ROLE();
+        vm.prank(HYPERNATIVE);
+        lockbox.revokeRole(pauserRole, HYPERNATIVE);
+        assertFalse(lockbox.hasRole(pauserRole, HYPERNATIVE));
     }
 
     function test_fork_ethereum_migrationFreezeAndSwitch() public {
@@ -39,8 +41,7 @@ contract EthereumForkTest is ForkBase {
         c.newAdapters[0] = newArb;
         c.newAdapters[1] = newBase;
         assertGt(_executeAsSafe("freeze", c), 0);
-        bytes memory closed =
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector);
+        bytes memory closed = _rateLimitExceeded(0, 1 ether);
         _fundUser(10 ether);
         _expectSendRevert(OFT_ADDRESS, ARB_EID, 1 ether, closed);
         _expectSendRevert(OFT_ADDRESS, BASE_EID, 1 ether, closed);
@@ -51,8 +52,8 @@ contract EthereumForkTest is ForkBase {
         assertGt(_executeAsSafe("switch", c), 0);
         assertEq(lockbox.peers(ARB_EID), bytes32(uint256(uint160(newArb))));
         assertEq(lockbox.peers(BASE_EID), bytes32(uint256(uint160(newBase))));
-        assertEq(lockbox.rateLimit(ARB_EID, false).limit, 100_000 ether);
-        assertEq(lockbox.rateLimit(BASE_EID, false).window, 4 hours);
+        assertEq(lockbox.rateLimits(ARB_EID).outboundLimit, 100_000 ether);
+        assertEq(lockbox.rateLimits(BASE_EID).outboundWindow, 4 hours);
         _send(OFT_ADDRESS, ARB_EID, 1 ether);
     }
 
@@ -63,22 +64,20 @@ contract EthereumForkTest is ForkBase {
         _assertNamespacesEmpty(OFT_ADDRESS);
         (address impl,) = deployer.deploy(c);
         _decide(c, impl);
-        c.rateLimits = _limits([ARB_EID, BASE_EID], 100_000 ether, 10_000 ether);
-        c.hasAggregate = true;
-        c.aggregateLimit = 150_000 ether;
-        c.aggregateWindow = 4 hours;
+        c.rateLimits = _limits(ETH_EID, 100_000 ether);
         assertGt(_executeAsSafe("upgrade", c), 0);
         assertEq(address(uint160(uint256(vm.load(OFT_ADDRESS, IMPLEMENTATION_SLOT)))), impl);
         assertEq(_snapshot(), before, "state changed across the upgrade");
         bytes32[] memory after_ = _loadSlots(OFT_ADDRESS);
-        for (uint256 i = 0; i < slots.length; i++) {
+        assertEq(uint256(after_[0]), 2, "initialized version");
+        for (uint256 i = 1; i < slots.length; i++) {
             assertEq(after_[i], slots[i], "OpenZeppelin slot changed");
         }
         assertEq(uint256(lockbox.allowlistMode()), uint256(IAllowlist.AllowlistMode.Blacklist));
-        assertEq(lockbox.escrow(), c.safe);
-        assertEq(lockbox.pauseUntilDuration(), 8 hours);
+        assertEq(lockbox.creditRedirectConfig().escrow, c.safe);
         assertTrue(lockbox.hasRole(lockbox.GUARDIAN_ROLE(), HYPERNATIVE));
-        assertEq(lockbox.aggregateInboundRateLimit().limit, 150_000 ether);
+        assertEq(lockbox.getRoleAdmin(lockbox.PAUSER_ROLE()), lockbox.GUARDIAN_ROLE());
+        assertEq(lockbox.rateLimits(AGGREGATE_INBOUND_ID).inboundLimit, 150_000 ether);
     }
 
     function _exercisePauses(
@@ -86,24 +85,23 @@ contract EthereumForkTest is ForkBase {
     ) private {
         _fundUser(10 ether);
         _send(OFT_ADDRESS, ARB_EID, 1 ether);
-        vm.prank(HYPERNATIVE);
-        lockbox.pauseBridgeUntil();
-        bytes memory paused = abi.encodeWithSelector(
-            PausableUntil.ContractPausedUntil.selector, lockbox.pausedUntil()
-        );
+        vm.prank(HYPERNATIVE); // the live PAUSER
+        lockbox.pauseBridge();
+        bytes memory paused = abi.encodeWithSignature("EnforcedPause()");
         _expectSendRevert(OFT_ADDRESS, ARB_EID, 1 ether, paused);
         _expectReceiveRevert(OFT_ADDRESS, BASE_EID, user, 1 ether, paused);
-        vm.warp(lockbox.pausedUntil() + 1);
-        _send(OFT_ADDRESS, ARB_EID, 1 ether);
+        vm.prank(c.safe); // the live UNPAUSER
+        lockbox.unpauseBridge();
 
         vm.prank(HYPERNATIVE);
         lockbox.setLanePaused(ARB_EID, true);
-        bytes memory lane = abi.encodeWithSelector(OFTControls.LanePaused.selector, ARB_EID);
+        bytes memory lane = abi.encodeWithSelector(LanePause.LanePaused.selector, ARB_EID);
         _expectSendRevert(OFT_ADDRESS, ARB_EID, 1 ether, lane);
         _expectReceiveRevert(OFT_ADDRESS, ARB_EID, user, 1 ether, lane);
         _send(OFT_ADDRESS, OP_EID, 1 ether);
         vm.prank(c.safe);
         lockbox.setLanePaused(ARB_EID, false);
+        _send(OFT_ADDRESS, ARB_EID, 1 ether);
     }
 
     function _exerciseAllowlistAndLimits(
@@ -119,26 +117,20 @@ contract EthereumForkTest is ForkBase {
         );
         assertEq(IERC20Metadata(ETHFI).balanceOf(blocked), 0);
 
+        // F7: per-lane limit through the live endpoint.
         _fundUser(200_000 ether);
-        bytes memory over =
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector);
-        _expectSendRevert(OFT_ADDRESS, ARB_EID, 100_001 ether, over);
-        vm.prank(HYPERNATIVE);
-        lockbox.lowerRateLimit(ARB_EID, false, 10_000 ether);
-        // earlier sends are still in flight
-        _expectSendRevert(OFT_ADDRESS, ARB_EID, 10_000 ether, over);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        vm.prank(HYPERNATIVE);
-        lockbox.lowerRateLimit(ARB_EID, false, 9_999 ether);
+        (, uint256 outAvailable,,) = lockbox.getRateLimitUsages(ARB_EID);
+        _expectSendRevert(
+            OFT_ADDRESS, ARB_EID, 100_001 ether, _rateLimitExceeded(outAvailable, 100_001 ether)
+        );
 
+        // F10: the aggregate id caps what all lanes together unlock.
         _receive(OFT_ADDRESS, ARB_EID, user, 90_000 ether);
         _receive(OFT_ADDRESS, BASE_EID, user, 59_000 ether);
+        (,,, uint256 inAvailable) = lockbox.getRateLimitUsages(AGGREGATE_INBOUND_ID);
+        assertLt(inAvailable, 2_000 ether);
         _expectReceiveRevert(
-            OFT_ADDRESS,
-            BASE_EID,
-            user,
-            2_000 ether,
-            abi.encodeWithSelector(LaneRateLimiter.AggregateInboundRateLimitExceeded.selector)
+            OFT_ADDRESS, BASE_EID, user, 2_000 ether, _rateLimitExceeded(inAvailable, 2_000 ether)
         );
     }
 
@@ -191,28 +183,6 @@ contract EthereumForkTest is ForkBase {
         assertEq(endpoint.lazyInboundNonce(OFT_ADDRESS, ARB_EID, peer), next);
     }
 
-    function _exercisePathwayBlock(
-        ChainInputs memory c
-    ) private {
-        address sendLib = endpoint.getSendLibrary(OFT_ADDRESS, ARB_EID);
-        (address recvLib,) = endpoint.getReceiveLibrary(OFT_ADDRESS, ARB_EID);
-        address blocked = _blockedLibrary();
-        vm.startPrank(HYPERNATIVE);
-        lockbox.blockPathway(ARB_EID, false);
-        lockbox.blockPathway(ARB_EID, true);
-        vm.stopPrank();
-        assertEq(endpoint.getSendLibrary(OFT_ADDRESS, ARB_EID), blocked);
-        assertFalse(endpoint.isValidReceiveLibrary(OFT_ADDRESS, ARB_EID, recvLib));
-        vm.expectRevert();
-        lockbox.quoteSend(_sendParam(ARB_EID, 1 ether), false);
-
-        vm.startPrank(c.safe); // the Safe is the delegate and restores the pinned libraries
-        endpoint.setSendLibrary(OFT_ADDRESS, ARB_EID, sendLib);
-        endpoint.setReceiveLibrary(OFT_ADDRESS, ARB_EID, recvLib, 0);
-        vm.stopPrank();
-        _send(OFT_ADDRESS, ARB_EID, 1 ether);
-    }
-
     function _snapshot() private view returns (bytes32) {
         IERC20Metadata token = IERC20Metadata(ETHFI);
         bytes32 tokenState = keccak256(
@@ -256,6 +226,13 @@ contract EthereumForkTest is ForkBase {
         );
     }
 
+    function _rateLimitExceeded(
+        uint256 available,
+        uint256 requested
+    ) private pure returns (bytes memory) {
+        return abi.encodeWithSelector(IRateLimiter.RateLimitExceeded.selector, available, requested);
+    }
+
     function _fundUser(
         uint256 amount
     ) private {
@@ -279,11 +256,6 @@ contract EthereumForkTest is ForkBase {
             abi.encodeWithSignature(
                 "AccessControlUnauthorizedAccount(address,bytes32)", account, role
             );
-    }
-
-    function _blockedLibrary() private view returns (address) {
-        (, bytes memory ret) = ENDPOINT.staticcall(abi.encodeWithSignature("blockedLibrary()"));
-        return abi.decode(ret, (address));
     }
 
     bytes32 private constant IMPLEMENTATION_SLOT =

@@ -8,7 +8,6 @@ import {Script} from "forge-std/Script.sol";
 struct RoleHolders {
     address pauser;
     address unpauser;
-    address pauserUntil;
     address blacklister;
     address whitelister;
     address messageOperator;
@@ -16,13 +15,14 @@ struct RoleHolders {
     address guardian;
 }
 
-/// @notice One lane limit from the config. Entries with an empty window are dropped when loading.
+/// @notice One LayerZero rate-limit id (a peer EID, or the lockbox aggregate id). A zero window turns
+///         that direction off, so it has no limit. An id with no entry has no config and is closed.
 struct LaneLimit {
-    uint32 eid;
-    bool inbound;
-    uint256 limit;
-    uint256 window;
-    uint256 floor;
+    uint256 id;
+    uint96 outboundLimit;
+    uint96 inboundLimit;
+    uint32 outboundWindow;
+    uint32 inboundWindow;
 }
 
 /// @notice Everything the batch builder needs for one chain. Addresses that are zero are skipped.
@@ -44,10 +44,6 @@ struct ChainInputs {
     address escrow;
     /// @dev 0 = leave as is, 1 = Blacklist, 2 = Whitelist. Open is the default after the upgrade.
     uint8 allowlistMode;
-    uint256 pauseUntilDuration;
-    bool hasAggregate;
-    uint256 aggregateLimit;
-    uint256 aggregateWindow;
     RoleHolders roles;
     LaneLimit[] rateLimits;
     /// @dev Lanes the new L2 adapter serves. Peers for these come from the old adapter, except
@@ -92,11 +88,6 @@ abstract contract ControlsConfig is Script {
         c.implementation = _address(json, string.concat(p, ".implementation"));
         c.escrow = _address(json, string.concat(p, ".escrow"));
         c.allowlistMode = uint8(_uint(json, string.concat(p, ".allowlistMode")));
-        c.pauseUntilDuration = _uint(json, ".pauseUntilDuration");
-        c.hasAggregate =
-            bytes(_string(json, string.concat(p, ".aggregateInboundWindow"))).length != 0;
-        c.aggregateLimit = _uint(json, string.concat(p, ".aggregateInboundLimit"));
-        c.aggregateWindow = _uint(json, string.concat(p, ".aggregateInboundWindow"));
         c.roles = _roles(json, string.concat(p, ".roles"));
         c.rateLimits = _rateLimits(json, string.concat(p, ".rateLimits"));
         c.lanes = _eids(json, string.concat(p, ".lanes"));
@@ -120,7 +111,6 @@ abstract contract ControlsConfig is Script {
     ) private view returns (RoleHolders memory r) {
         r.pauser = _address(json, string.concat(p, ".pauser"));
         r.unpauser = _address(json, string.concat(p, ".unpauser"));
-        r.pauserUntil = _address(json, string.concat(p, ".pauserUntil"));
         r.blacklister = _address(json, string.concat(p, ".blacklister"));
         r.whitelister = _address(json, string.concat(p, ".whitelister"));
         r.messageOperator = _address(json, string.concat(p, ".messageOperator"));
@@ -128,7 +118,8 @@ abstract contract ControlsConfig is Script {
         r.guardian = _address(json, string.concat(p, ".guardian"));
     }
 
-    /// @dev An entry with an empty window is skipped, so a half-filled entry never closes a lane.
+    /// @dev Every field is required; a half-filled entry is dropped and its lane stays unconfigured,
+    ///      which the upgrade phase rejects.
     function _rateLimits(
         string memory json,
         string memory p
@@ -138,19 +129,31 @@ abstract contract ControlsConfig is Script {
         uint256 kept;
         for (uint256 i = 0; i < n; i++) {
             string memory e = string.concat(p, "[", vm.toString(i), "]");
-            if (bytes(_string(json, string.concat(e, ".window"))).length == 0) continue;
+            if (!_complete(json, e)) continue;
             tmp[kept++] = LaneLimit({
-                eid: uint32(vm.parseJsonUint(json, string.concat(e, ".eid"))),
-                inbound: vm.parseJsonBool(json, string.concat(e, ".inbound")),
-                limit: _uint(json, string.concat(e, ".limit")),
-                window: _uint(json, string.concat(e, ".window")),
-                floor: _uint(json, string.concat(e, ".floor"))
+                id: vm.parseUint(_string(json, string.concat(e, ".id"))),
+                outboundLimit: uint96(_uint(json, string.concat(e, ".outboundLimit"))),
+                inboundLimit: uint96(_uint(json, string.concat(e, ".inboundLimit"))),
+                outboundWindow: uint32(_uint(json, string.concat(e, ".outboundWindow"))),
+                inboundWindow: uint32(_uint(json, string.concat(e, ".inboundWindow")))
             });
         }
         out = new LaneLimit[](kept);
         for (uint256 i = 0; i < kept; i++) {
             out[i] = tmp[i];
         }
+    }
+
+    function _complete(
+        string memory json,
+        string memory e
+    ) private view returns (bool) {
+        string[5] memory keys =
+            [".id", ".outboundLimit", ".inboundLimit", ".outboundWindow", ".inboundWindow"];
+        for (uint256 i = 0; i < keys.length; i++) {
+            if (bytes(_string(json, string.concat(e, keys[i]))).length == 0) return false;
+        }
+        return true;
     }
 
     function _eids(

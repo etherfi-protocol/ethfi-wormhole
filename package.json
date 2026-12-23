@@ -2,7 +2,7 @@
   "name": "ethfi-wormhole",
   "private": true,
   "dependencies": {
-    "@layerzerolabs/utils-evm-contracts": "1.2.84",
-    "@layerzerolabs/utils-upgradeable-evm-contracts": "1.2.84"
+    "@layerzerolabs/utils-evm-contracts": "4.0.27",
+    "@layerzerolabs/utils-upgradeable-evm-contracts": "4.0.27"
   }
 }

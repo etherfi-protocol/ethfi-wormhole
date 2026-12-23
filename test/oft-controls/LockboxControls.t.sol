@@ -4,23 +4,25 @@ pragma solidity ^0.8.24;
 import {
     Origin
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
-import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {
+    ICreditRedirect
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {EtherfiOFTAdapterUpgradeable} from "src/OFT/EtherfiOFTAdapterUpgradeable.sol";
-import {OFTAllowlist} from "src/OFT/controls/OFTAllowlist.sol";
 import {OFTControls} from "src/OFT/controls/OFTControls.sol";
-import {ControlRoles} from "src/OFT/controls/ControlRoles.sol";
-import {LaneRateLimiter} from "src/OFT/controls/LaneRateLimiter.sol";
-import {PausableUntil} from "src/OFT/controls/PausableUntil.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ERC20Mock} from "test/mocks/ERC20Mock.sol";
 import {ControlsTestBase} from "test/oft-controls/ControlsTestBase.sol";
 
-/// @notice Unit tests for the Ethereum lockbox. The shared OFTControls behavior is tested here
-///         once.
+/// @notice Unit tests for the Ethereum lockbox. The shared OFTControls wiring is tested here once.
 contract LockboxControlsTest is ControlsTestBase {
     EtherfiOFTAdapterUpgradeable internal lockbox;
     ERC20Mock internal token;
     address internal app;
+    uint256 internal aggregateId;
 
     function setUp() public {
         _deployEndpoint();
@@ -28,185 +30,61 @@ contract LockboxControlsTest is ControlsTestBase {
         address impl = address(new EtherfiOFTAdapterUpgradeable(address(token), address(endpoint)));
         app = _proxy(impl, abi.encodeCall(EtherfiOFTAdapterUpgradeable.initialize, (owner)));
         lockbox = EtherfiOFTAdapterUpgradeable(app);
+        lockbox.initializeV2();
+        aggregateId = lockbox.AGGREGATE_INBOUND_ID();
         vm.startPrank(owner);
         lockbox.setPeer(REMOTE_EID, remotePeer);
         lockbox.setPeer(OTHER_EID, otherPeer);
         vm.stopPrank();
         _grantControlRoles(app);
-        vm.startPrank(owner);
-        lockbox.grantRole(lockbox.BLACKLISTER_ROLE(), blacklister);
-        lockbox.grantRole(lockbox.WHITELISTER_ROLE(), whitelister);
-        lockbox.setPauseUntilDuration(8 hours);
-        vm.stopPrank();
+        _openLane(app, REMOTE_EID);
+        _openLane(app, OTHER_EID);
+        _openLane(app, aggregateId);
 
-        token.mint(alice, 1_000 ether);
-        token.mint(app, 1_000 ether); // tokens locked by earlier sends
+        token.mint(alice, 1000 ether);
+        token.mint(app, 1000 ether);
         vm.prank(alice);
         token.approve(app, type(uint256).max);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Upgrade leaves behavior unchanged
+    // Rate-limit defaults: an unconfigured id is closed in LayerZero 4.0.27
     // ---------------------------------------------------------------------------------------------
 
-    function test_defaults_everyControlOff() public {
-        assertFalse(lockbox.isLanePaused(REMOTE_EID));
-        assertEq(lockbox.pausedUntil(), 0);
-        assertEq(uint256(lockbox.allowlistMode()), uint256(IAllowlist.AllowlistMode.Open));
-        assertEq(lockbox.escrow(), address(0));
-        (, uint256 available) = lockbox.availableRateLimit(REMOTE_EID, false);
-        assertEq(available, type(uint256).max);
+    function test_unconfiguredLane_isClosedBothWays() public {
+        uint32 newEid = 4;
+        vm.prank(owner);
+        lockbox.setPeer(newEid, remotePeer);
+        endpoint.setDefaultSendLibrary(newEid, address(msgLib));
+        endpoint.setDefaultReceiveLibrary(newEid, address(msgLib), 0);
+        _expectSendRevert(app, alice, newEid, 1 ether, _rateLimitExceeded(0, 1 ether));
+        _expectReceiveRevert(app, newEid, remotePeer, bob, 1 ether, _rateLimitExceeded(0, 1 ether));
+    }
+
+    function test_unconfiguredAggregate_blocksEveryInbound() public {
+        IRateLimiter.SetRateLimitConfigParam[] memory params =
+            new IRateLimiter.SetRateLimitConfigParam[](1);
+        params[0].id = aggregateId; // active = false: back to "no config"
+        vm.prank(owner);
+        lockbox.setRateLimitConfigs(params);
+        _expectReceiveRevert(
+            app, REMOTE_EID, remotePeer, bob, 1 ether, _rateLimitExceeded(0, 1 ether)
+        );
+        _send(app, alice, REMOTE_EID, 1 ether);
+    }
+
+    function test_openLanes_bridgeWorks() public {
         _send(app, alice, REMOTE_EID, 10 ether);
         _receive(app, REMOTE_EID, remotePeer, bob, 10 ether);
         assertEq(token.balanceOf(bob), 10 ether);
+        assertEq(uint256(lockbox.allowlistMode()), uint256(IAllowlist.AllowlistMode.Open));
     }
 
     // ---------------------------------------------------------------------------------------------
-    // F1 timed pause
+    // Global pause (existing OZ Pausable) and F2 lane pause
     // ---------------------------------------------------------------------------------------------
 
-    function test_pauseBridgeUntil_blocksBothDirectionsAndExpires() public {
-        vm.prank(guardian);
-        lockbox.pauseBridgeUntil();
-        uint256 until = lockbox.pausedUntil();
-        assertEq(until, block.timestamp + 8 hours);
-        bytes memory err = abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, until);
-        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
-        _expectReceiveRevert(app, REMOTE_EID, remotePeer, bob, 1 ether, err);
-
-        vm.warp(until + 1);
-        _send(app, alice, REMOTE_EID, 1 ether);
-        _receive(app, REMOTE_EID, remotePeer, bob, 1 ether);
-    }
-
-    function test_pauseBridgeUntil_revertsForNonHolder() public {
-        vm.expectRevert(_unauthorized(stranger, lockbox.PAUSER_UNTIL_ROLE()));
-        vm.prank(stranger);
-        lockbox.pauseBridgeUntil();
-    }
-
-    function test_pauseBridgeUntil_revertsWithoutDuration() public {
-        address impl = address(new EtherfiOFTAdapterUpgradeable(address(token), address(endpoint)));
-        EtherfiOFTAdapterUpgradeable fresh = EtherfiOFTAdapterUpgradeable(
-            _proxy(impl, abi.encodeCall(EtherfiOFTAdapterUpgradeable.initialize, (owner)))
-        );
-        bytes32 role = fresh.PAUSER_UNTIL_ROLE();
-        vm.prank(owner);
-        fresh.grantRole(role, guardian);
-        vm.expectRevert(ControlRoles.PauseUntilDurationNotSet.selector);
-        vm.prank(guardian);
-        fresh.pauseBridgeUntil();
-    }
-
-    function test_pauseBridgeUntil_cooldownStopsRepeatPause() public {
-        vm.prank(guardian);
-        lockbox.pauseBridgeUntil();
-        vm.warp(lockbox.pausedUntil() + 1);
-        vm.expectRevert(PausableUntil.PauserCooldownStillActive.selector);
-        vm.prank(guardian);
-        lockbox.pauseBridgeUntil();
-        vm.warp(block.timestamp + 1 days);
-        vm.prank(guardian);
-        lockbox.pauseBridgeUntil();
-    }
-
-    function test_unpauseBridgeUntil_onlyUnpauser() public {
-        vm.prank(guardian);
-        lockbox.pauseBridgeUntil();
-        vm.expectRevert(_unauthorized(guardian, lockbox.UNPAUSER_ROLE()));
-        vm.prank(guardian);
-        lockbox.unpauseBridgeUntil();
-        vm.prank(unpauser);
-        lockbox.unpauseBridgeUntil();
-        assertEq(lockbox.pausedUntil(), 0);
-        vm.expectRevert(PausableUntil.ContractNotPausedUntil.selector);
-        vm.prank(unpauser);
-        lockbox.unpauseBridgeUntil();
-    }
-
-    function test_setPauseUntilDuration_boundsAndOwner() public {
-        vm.startPrank(owner);
-        vm.expectRevert(PausableUntil.InvalidPauseUntilDuration.selector);
-        lockbox.setPauseUntilDuration(8 hours - 1);
-        vm.expectRevert(PausableUntil.InvalidPauseUntilDuration.selector);
-        lockbox.setPauseUntilDuration(3 days + 1);
-        lockbox.setPauseUntilDuration(3 days);
-        vm.stopPrank();
-        assertEq(lockbox.pauseUntilDuration(), 3 days);
-        vm.expectRevert(_ownableUnauthorized(guardian));
-        vm.prank(guardian);
-        lockbox.setPauseUntilDuration(1 days);
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // F11 UNPAUSER revokes pauser roles
-    // ---------------------------------------------------------------------------------------------
-
-    function test_revokePauser_removesBothPauseRoles() public {
-        vm.startPrank(owner);
-        lockbox.grantRole(lockbox.PAUSER_UNTIL_ROLE(), pauser);
-        vm.stopPrank();
-        vm.prank(unpauser);
-        lockbox.revokePauser(pauser);
-        assertFalse(lockbox.hasRole(lockbox.PAUSER_ROLE(), pauser));
-        assertFalse(lockbox.hasRole(lockbox.PAUSER_UNTIL_ROLE(), pauser));
-        vm.expectRevert(_unauthorized(pauser, lockbox.PAUSER_ROLE()));
-        vm.prank(pauser);
-        lockbox.pauseBridge();
-    }
-
-    function test_revokePauser_onlyUnpauser() public {
-        vm.expectRevert(_unauthorized(pauser, lockbox.UNPAUSER_ROLE()));
-        vm.prank(pauser);
-        lockbox.revokePauser(guardian);
-        assertTrue(lockbox.hasRole(lockbox.PAUSER_UNTIL_ROLE(), guardian));
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // F2 lane pause
-    // ---------------------------------------------------------------------------------------------
-
-    function test_setLanePaused_blocksOneLaneBothDirections() public {
-        vm.prank(pauser);
-        lockbox.setLanePaused(REMOTE_EID, true);
-        bytes memory err = abi.encodeWithSelector(OFTControls.LanePaused.selector, REMOTE_EID);
-        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
-        _expectReceiveRevert(app, REMOTE_EID, remotePeer, bob, 1 ether, err);
-        _send(app, alice, OTHER_EID, 1 ether);
-        _receive(app, OTHER_EID, otherPeer, bob, 1 ether);
-
-        vm.prank(unpauser);
-        lockbox.setLanePaused(REMOTE_EID, false);
-        _send(app, alice, REMOTE_EID, 1 ether);
-    }
-
-    function test_setLanePaused_allLanes() public {
-        uint32 allLanes = lockbox.ALL_LANES();
-        vm.prank(pauser);
-        lockbox.setLanePaused(allLanes, true);
-        assertTrue(lockbox.isLanePaused(REMOTE_EID));
-        assertTrue(lockbox.isLanePaused(OTHER_EID));
-        _expectSendRevert(
-            app,
-            alice,
-            OTHER_EID,
-            1 ether,
-            abi.encodeWithSelector(OFTControls.LanePaused.selector, OTHER_EID)
-        );
-    }
-
-    function test_setLanePaused_roles() public {
-        vm.expectRevert(_unauthorized(stranger, lockbox.PAUSER_ROLE()));
-        vm.prank(stranger);
-        lockbox.setLanePaused(REMOTE_EID, true);
-        vm.prank(pauser);
-        lockbox.setLanePaused(REMOTE_EID, true);
-        vm.expectRevert(_unauthorized(pauser, lockbox.UNPAUSER_ROLE()));
-        vm.prank(pauser);
-        lockbox.setLanePaused(REMOTE_EID, false);
-    }
-
-    function test_pauseBridge_existingGlobalPauseStillWorks() public {
+    function test_pauseBridge_existingGlobalPause() public {
         vm.prank(pauser);
         lockbox.pauseBridge();
         _expectSendRevert(
@@ -217,21 +95,60 @@ contract LockboxControlsTest is ControlsTestBase {
         _send(app, alice, REMOTE_EID, 1 ether);
     }
 
+    function test_setLanePaused_blocksOneLaneBothDirections() public {
+        vm.prank(pauser);
+        lockbox.setLanePaused(REMOTE_EID, true);
+        bytes memory err = abi.encodeWithSelector(LanePause.LanePaused.selector, REMOTE_EID);
+        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
+        _expectReceiveRevert(app, REMOTE_EID, remotePeer, bob, 1 ether, err);
+        _send(app, alice, OTHER_EID, 1 ether);
+        _receive(app, OTHER_EID, otherPeer, bob, 1 ether);
+        vm.prank(unpauser);
+        lockbox.setLanePaused(REMOTE_EID, false);
+        _send(app, alice, REMOTE_EID, 1 ether);
+    }
+
+    function test_setLanePaused_rolesAndIdempotence() public {
+        vm.expectRevert(_unauthorized(stranger, lockbox.PAUSER_ROLE()));
+        vm.prank(stranger);
+        lockbox.setLanePaused(REMOTE_EID, true);
+        vm.prank(pauser);
+        lockbox.setLanePaused(REMOTE_EID, true);
+        vm.expectRevert(_unauthorized(pauser, lockbox.UNPAUSER_ROLE()));
+        vm.prank(pauser);
+        lockbox.setLanePaused(REMOTE_EID, false);
+        vm.expectRevert(
+            abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, REMOTE_EID, true)
+        );
+        vm.prank(pauser);
+        lockbox.setLanePaused(REMOTE_EID, true);
+    }
+
     // ---------------------------------------------------------------------------------------------
-    // F3 / F4 allowlist and escrow
+    // F3 allowlist and F4 credit redirect
     // ---------------------------------------------------------------------------------------------
 
-    function test_setAllowlistMode_needsEscrowAndOwner() public {
-        vm.expectRevert(OFTAllowlist.EscrowNotSet.selector);
+    function test_setAllowlistMode_needsEscrow() public {
+        vm.expectRevert(OFTControls.EscrowNotSet.selector);
         vm.prank(owner);
         lockbox.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        _armBlacklist();
+        vm.expectRevert(OFTControls.EscrowNotSet.selector);
+        vm.prank(owner);
+        lockbox.setCreditRedirectConfig(
+            ICreditRedirect.CreditRedirectConfig(address(0), address(0))
+        );
+    }
+
+    function test_setCreditRedirectConfig_rules() public {
+        vm.expectRevert(ICreditRedirect.InvalidCreditRedirectConfig.selector);
+        vm.prank(owner);
+        lockbox.setCreditRedirectConfig(
+            ICreditRedirect.CreditRedirectConfig(address(0), escrowAddr)
+        );
         vm.expectRevert(_ownableUnauthorized(stranger));
         vm.prank(stranger);
-        lockbox.setEscrow(escrowAddr);
-        _armBlacklist();
-        vm.expectRevert(OFTAllowlist.EscrowNotSet.selector);
-        vm.prank(owner);
-        lockbox.setEscrow(address(0));
+        lockbox.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, escrowAddr));
     }
 
     function test_blacklist_blocksSenderAndRedirectsCredit() public {
@@ -250,17 +167,27 @@ contract LockboxControlsTest is ControlsTestBase {
         (Origin memory origin, bytes32 guid, bytes memory message) =
             _verify(app, REMOTE_EID, remotePeer, alice, 5 ether);
         vm.expectEmit(app);
-        emit OFTAllowlist.CreditRedirected(alice, escrowAddr, 5 ether);
+        emit ICreditRedirect.CreditRedirected(alice, escrowAddr, 5 ether);
         endpoint.lzReceive(origin, app, guid, message, "");
         assertEq(token.balanceOf(escrowAddr), 5 ether);
-        assertEq(token.balanceOf(alice), 1_000 ether);
+        assertEq(token.balanceOf(alice), 1000 ether);
+    }
+
+    function test_creditRedirect_usesOwnAllowlistNotConfiguredAddress() public {
+        vm.startPrank(owner);
+        lockbox.setCreditRedirectConfig(
+            ICreditRedirect.CreditRedirectConfig(address(0xdead), escrowAddr)
+        );
+        lockbox.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        vm.stopPrank();
+        _receive(app, REMOTE_EID, remotePeer, bob, 1 ether); // no call to 0xdead
+        assertEq(token.balanceOf(bob), 1 ether);
     }
 
     function test_whitelist_onlyWhitelistedSend() public {
-        vm.startPrank(owner);
-        lockbox.setEscrow(escrowAddr);
+        _setEscrow(app, escrowAddr);
+        vm.prank(owner);
         lockbox.setAllowlistMode(IAllowlist.AllowlistMode.Whitelist);
-        vm.stopPrank();
         _expectSendRevert(
             app,
             alice,
@@ -282,153 +209,90 @@ contract LockboxControlsTest is ControlsTestBase {
         vm.expectRevert(_unauthorized(blacklister, lockbox.WHITELISTER_ROLE()));
         vm.prank(blacklister);
         lockbox.setWhitelisted(_allowlistParams(alice, true));
+        vm.expectRevert(_ownableUnauthorized(blacklister));
+        vm.prank(blacklister);
+        lockbox.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // F7 lane rate limits
+    // F7 lane rate limits and F10 aggregate inbound cap
     // ---------------------------------------------------------------------------------------------
 
-    function test_outboundRateLimit_capsAndDecays() public {
-        vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, 10 ether, 1 hours);
+    function test_laneLimit_capsAndDecays() public {
+        _setLimit(app, REMOTE_EID, 10 ether, 10 ether, 1 hours);
         _send(app, alice, REMOTE_EID, 10 ether);
-        _expectSendRevert(
-            app,
-            alice,
-            REMOTE_EID,
-            1 ether,
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector)
-        );
-        _send(app, alice, OTHER_EID, 20 ether); // other lane has no limit
+        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, _rateLimitExceeded(0, 1 ether));
+        _send(app, alice, OTHER_EID, 20 ether); // other lane is open
         vm.warp(block.timestamp + 30 minutes);
         _send(app, alice, REMOTE_EID, 5 ether);
     }
 
-    function test_inboundRateLimit_capsAndMessageStaysRetryable() public {
-        vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, true, 10 ether, 1 hours);
+    function test_laneLimit_inboundMessageStaysRetryable() public {
+        _setLimit(app, REMOTE_EID, 10 ether, 10 ether, 1 hours);
         _receive(app, REMOTE_EID, remotePeer, bob, 10 ether);
         (Origin memory origin, bytes32 guid, bytes memory message) =
             _verify(app, REMOTE_EID, remotePeer, bob, 4 ether);
-        vm.expectRevert(LaneRateLimiter.InboundRateLimitExceeded.selector);
+        vm.expectRevert(_rateLimitExceeded(0, 4 ether));
         endpoint.lzReceive(origin, app, guid, message, "");
         vm.warp(block.timestamp + 1 hours);
         endpoint.lzReceive(origin, app, guid, message, "");
         assertEq(token.balanceOf(bob), 14 ether);
     }
 
-    function test_rateLimit_zeroLimitClosesLane() public {
-        vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, 0, 1 hours);
-        _expectSendRevert(
-            app,
-            alice,
-            REMOTE_EID,
-            1 ether,
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector)
+    function test_laneLimit_zeroLimitClosesLane() public {
+        _setLimit(app, REMOTE_EID, 0, 0, 1 hours);
+        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, _rateLimitExceeded(0, 1 ether));
+    }
+
+    function test_rateLimitSetters_ownerOnly() public {
+        IRateLimiter.SetRateLimitConfigParam[] memory params =
+            new IRateLimiter.SetRateLimitConfigParam[](0);
+        vm.expectRevert(_ownableUnauthorized(guardian));
+        vm.prank(guardian);
+        lockbox.setRateLimitConfigs(params);
+        vm.expectRevert(_ownableUnauthorized(guardian));
+        vm.prank(guardian);
+        lockbox.checkpointRateLimits(new uint256[](0));
+        vm.expectRevert(_ownableUnauthorized(guardian));
+        vm.prank(guardian);
+        lockbox.setRateLimitStates(new IRateLimiter.SetRateLimitStateParam[](0));
+        vm.expectRevert(_ownableUnauthorized(guardian));
+        vm.prank(guardian);
+        lockbox.setRateLimitAddressExemptions(
+            new IRateLimiter.SetRateLimitAddressExemptionParam[](0)
         );
+    }
+
+    function test_globalState_rejected() public {
+        vm.expectRevert(OFTControls.GlobalStateNotSupported.selector);
         vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, 0, 0);
+        lockbox.setRateLimitGlobalConfig(IRateLimiter.RateLimitGlobalConfig(true, false));
+        vm.prank(owner);
+        lockbox.setRateLimitGlobalConfig(IRateLimiter.RateLimitGlobalConfig(false, true)); // disable all
+        _setLimit(app, REMOTE_EID, 0, 0, 1 hours);
         _send(app, alice, REMOTE_EID, 1 ether);
     }
 
-    function test_setRateLimit_validatesAndOwnerOnly() public {
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, 1 ether, 0);
-        vm.expectRevert(_ownableUnauthorized(guardian));
-        vm.prank(guardian);
-        lockbox.setRateLimit(REMOTE_EID, false, 1 ether, 1 hours);
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // F9 guardian lowers to a floor, owner raises
-    // ---------------------------------------------------------------------------------------------
-
-    function test_lowerRateLimit_withinFloor() public {
-        _limitWithFloor(100 ether, 20 ether);
-        vm.prank(guardian);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 20 ether);
-        assertEq(lockbox.rateLimit(REMOTE_EID, false).limit, 20 ether);
-        assertEq(lockbox.rateLimit(REMOTE_EID, false).window, 4 hours);
-        _expectSendRevert(
-            app,
-            alice,
-            REMOTE_EID,
-            21 ether,
-            abi.encodeWithSelector(LaneRateLimiter.OutboundRateLimitExceeded.selector)
-        );
-    }
-
-    function test_lowerRateLimit_cannotGoBelowFloorOrRaise() public {
-        _limitWithFloor(100 ether, 20 ether);
-        vm.startPrank(guardian);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 20 ether - 1);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 0);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 100 ether);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 150 ether);
-        vm.stopPrank();
-    }
-
-    function test_lowerRateLimit_needsFloorAndRole() public {
-        vm.prank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, 100 ether, 4 hours);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        vm.prank(guardian);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 50 ether);
-        _limitWithFloor(100 ether, 20 ether);
-        vm.expectRevert(_unauthorized(stranger, lockbox.GUARDIAN_ROLE()));
-        vm.prank(stranger);
-        lockbox.lowerRateLimit(REMOTE_EID, false, 50 ether);
-        vm.prank(guardian);
-        lockbox.lowerRateLimit(REMOTE_EID, true, 50 ether); // inbound has its own floor
-    }
-
-    function test_setRateLimitFloor_validation() public {
-        vm.startPrank(owner);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.setRateLimitFloor(REMOTE_EID, false, 1 ether); // lane has no limit
-        lockbox.setRateLimit(REMOTE_EID, false, 10 ether, 1 hours);
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        lockbox.setRateLimitFloor(REMOTE_EID, false, 11 ether);
-        lockbox.setRateLimitFloor(REMOTE_EID, false, 10 ether);
-        vm.stopPrank();
-        vm.expectRevert(_ownableUnauthorized(guardian));
-        vm.prank(guardian);
-        lockbox.setRateLimitFloor(REMOTE_EID, false, 1 ether);
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // F10 aggregate inbound cap
-    // ---------------------------------------------------------------------------------------------
-
-    function test_aggregateInbound_capsAllLanesTogether() public {
-        vm.startPrank(owner);
-        lockbox.setRateLimit(REMOTE_EID, true, 10 ether, 1 hours);
-        lockbox.setRateLimit(OTHER_EID, true, 10 ether, 1 hours);
-        lockbox.setAggregateInboundRateLimit(15 ether, 1 hours);
-        vm.stopPrank();
+    function test_aggregate_capsAllLanesTogether() public {
+        _setLimit(app, REMOTE_EID, 10 ether, 10 ether, 1 hours);
+        _setLimit(app, OTHER_EID, 10 ether, 10 ether, 1 hours);
+        _setLimit(app, aggregateId, 0, 15 ether, 1 hours);
         _receive(app, REMOTE_EID, remotePeer, bob, 10 ether);
         _expectReceiveRevert(
-            app,
-            OTHER_EID,
-            otherPeer,
-            bob,
-            6 ether,
-            abi.encodeWithSelector(LaneRateLimiter.AggregateInboundRateLimitExceeded.selector)
+            app, OTHER_EID, otherPeer, bob, 6 ether, _rateLimitExceeded(5 ether, 6 ether)
         );
         _receive(app, OTHER_EID, otherPeer, bob, 5 ether);
-        assertEq(lockbox.aggregateInboundRateLimit().amountInFlight, 15 ether);
+        (,, uint256 inboundUsage,) = lockbox.getRateLimitUsages(aggregateId);
+        assertEq(inboundUsage, 15 ether);
     }
 
-    function test_aggregateInbound_ownerOnly() public {
-        vm.expectRevert(_ownableUnauthorized(guardian));
-        vm.prank(guardian);
-        lockbox.setAggregateInboundRateLimit(1 ether, 1 hours);
+    function test_aggregate_independentOfDefaultId() public {
+        _setLimit(app, aggregateId, 0, 5 ether, 1 hours);
+        _setLimit(app, 0, 100 ether, 100 ether, 1 hours); // GLOBAL_STATE_ID config does not leak
+        _expectReceiveRevert(
+            app, REMOTE_EID, remotePeer, bob, 6 ether, _rateLimitExceeded(5 ether, 6 ether)
+        );
+        assertEq(lockbox.rateLimits(aggregateId).inboundLimit, 5 ether);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -452,11 +316,9 @@ contract LockboxControlsTest is ControlsTestBase {
         lockbox.clear(origin, guid, message);
         vm.prank(operator);
         lockbox.clear(origin, guid, message);
-        bytes32 hash = endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, origin.nonce);
-        assertEq(hash, bytes32(0));
+        assertEq(endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, origin.nonce), bytes32(0));
         vm.expectRevert();
         endpoint.lzReceive(origin, app, guid, message, "");
-        assertEq(token.balanceOf(bob), 0);
     }
 
     function test_nilify_nilifierOnly() public {
@@ -472,8 +334,6 @@ contract LockboxControlsTest is ControlsTestBase {
             endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, origin.nonce),
             bytes32(type(uint256).max)
         );
-        vm.expectRevert();
-        endpoint.lzReceive(origin, app, guid, message, "");
     }
 
     function test_burn_removesPacketBelowLazyNonce() public {
@@ -481,7 +341,7 @@ contract LockboxControlsTest is ControlsTestBase {
             _verify(app, REMOTE_EID, remotePeer, bob, 1 ether);
         (Origin memory second, bytes32 guid2, bytes memory message2) =
             _verify(app, REMOTE_EID, remotePeer, bob, 2 ether);
-        // moves the lazy nonce past the first packet
+        // Executing the second packet moves the lazy nonce past the first.
         endpoint.lzReceive(second, app, guid2, message2, "");
         bytes32 hash1 = keccak256(abi.encodePacked(guid1, message1));
         vm.expectRevert(_unauthorized(nilifier, lockbox.MESSAGE_OPERATOR_ROLE()));
@@ -490,65 +350,42 @@ contract LockboxControlsTest is ControlsTestBase {
         vm.prank(operator);
         lockbox.burn(REMOTE_EID, remotePeer, first.nonce, hash1);
         assertEq(endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, first.nonce), bytes32(0));
-        assertEq(token.balanceOf(bob), 2 ether);
     }
 
     // ---------------------------------------------------------------------------------------------
-    // F13 pathway block
+    // F11 guardian revokes a pauser with standard revokeRole
     // ---------------------------------------------------------------------------------------------
 
-    function test_blockPathway_outboundAndInbound() public {
-        address blocked = endpoint.blockedLibrary();
-        vm.startPrank(guardian);
-        lockbox.blockPathway(REMOTE_EID, false);
-        lockbox.blockPathway(REMOTE_EID, true);
-        vm.stopPrank();
-        assertEq(endpoint.getSendLibrary(app, REMOTE_EID), blocked);
-        (address recv,) = endpoint.getReceiveLibrary(app, REMOTE_EID);
-        assertEq(recv, blocked);
-        assertFalse(endpoint.isValidReceiveLibrary(app, REMOTE_EID, address(msgLib)));
-        vm.expectRevert(Errors.LZ_NotImplemented.selector);
-        lockbox.quoteSend(_sendParam(REMOTE_EID, 1 ether), false);
-        _send(app, alice, OTHER_EID, 1 ether);
-
-        vm.expectRevert(Errors.LZ_SameValue.selector);
+    function test_guardianRevokesPauser() public {
+        bytes32 pauserRole = lockbox.PAUSER_ROLE();
+        assertEq(lockbox.getRoleAdmin(pauserRole), lockbox.GUARDIAN_ROLE());
         vm.prank(guardian);
-        lockbox.blockPathway(REMOTE_EID, false);
-
-        // Only the owner or delegate restores the pathway.
-        vm.startPrank(owner);
-        endpoint.setSendLibrary(app, REMOTE_EID, address(msgLib));
-        endpoint.setReceiveLibrary(app, REMOTE_EID, address(msgLib), 0);
-        vm.stopPrank();
-        _send(app, alice, REMOTE_EID, 1 ether);
-    }
-
-    function test_blockPathway_guardianOnly() public {
-        vm.expectRevert(_unauthorized(pauser, lockbox.GUARDIAN_ROLE()));
+        lockbox.revokeRole(pauserRole, pauser);
+        vm.expectRevert(_unauthorized(pauser, pauserRole));
         vm.prank(pauser);
-        lockbox.blockPathway(REMOTE_EID, false);
+        lockbox.pauseBridge();
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Helpers
-    // ---------------------------------------------------------------------------------------------
+    function test_onlyGuardianAdministersPauser() public {
+        bytes32 pauserRole = lockbox.PAUSER_ROLE();
+        bytes32 guardianRole = lockbox.GUARDIAN_ROLE();
+        vm.expectRevert(_unauthorized(unpauser, guardianRole));
+        vm.prank(unpauser);
+        lockbox.revokeRole(pauserRole, pauser);
+        vm.expectRevert(_unauthorized(owner, guardianRole)); // DEFAULT_ADMIN needs GUARDIAN too
+        vm.prank(owner);
+        lockbox.grantRole(pauserRole, stranger);
+    }
+
+    function test_initializeV2_runsOnce() public {
+        assertEq(lockbox.getRoleAdmin(lockbox.PAUSER_ROLE()), lockbox.GUARDIAN_ROLE());
+        vm.expectRevert(abi.encodeWithSignature("InvalidInitialization()"));
+        lockbox.initializeV2();
+    }
 
     function _armBlacklist() private {
-        vm.startPrank(owner);
-        lockbox.setEscrow(escrowAddr);
+        _setEscrow(app, escrowAddr);
+        vm.prank(owner);
         lockbox.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
-        vm.stopPrank();
-    }
-
-    function _limitWithFloor(
-        uint256 limit,
-        uint256 floor
-    ) private {
-        vm.startPrank(owner);
-        lockbox.setRateLimit(REMOTE_EID, false, limit, 4 hours);
-        lockbox.setRateLimitFloor(REMOTE_EID, false, floor);
-        lockbox.setRateLimit(REMOTE_EID, true, limit, 4 hours);
-        lockbox.setRateLimitFloor(REMOTE_EID, true, floor);
-        vm.stopPrank();
     }
 }

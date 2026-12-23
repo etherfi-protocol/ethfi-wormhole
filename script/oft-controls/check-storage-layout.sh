@@ -3,7 +3,7 @@
 #
 # 1. forge inspect: the upgradeable contracts keep zero sequential storage slots. All state, old and
 #    new, lives in ERC-7201 namespaces, so an upgrade cannot shift a slot.
-# 2. Every erc7201 annotation in src/OFT/controls matches the constant next to it (cast
+# 2. Every erc7201 annotation in src/OFT/controls and the LayerZero modules matches its constant (cast
 #    index-erc7201).
 # 3. cast storage: on each live proxy, the first slots of every new namespace are empty, so the new
 #    code starts from zero state. Chains whose RPC env var is unset are skipped.
@@ -45,8 +45,21 @@ while IFS= read -r file; do
     fi
   done < <(grep -o 'erc7201:[A-Za-z0-9._]*' "$file" | cut -d: -f2)
 done < <(find src/OFT/controls -name '*.sol' | sort)
-# LayerZero allowlist module (utils-upgradeable-evm-contracts 1.2.84)
-namespaces+=("$(cast index-erc7201 layerzerov2.storage.allowlist)")
+# LayerZero modules (utils-upgradeable-evm-contracts 4.0.27): their annotations must match too.
+lz=node_modules/@layerzerolabs/utils-upgradeable-evm-contracts/contracts
+for module in allowlist/AllowlistBaseUpgradeable credit-redirect/CreditRedirectBaseUpgradeable \
+  rate-limiter/RateLimiterBaseUpgradeable; do
+  file="$lz/$module.sol"
+  id=$(grep -o 'erc7201:[A-Za-z0-9._]*' "$file" | cut -d: -f2)
+  expected=$(cast index-erc7201 "$id")
+  if grep -qi "${expected#0x}" "$file"; then
+    echo "ok   $id = $expected ($module)"
+    namespaces+=("$expected")
+  else
+    echo "FAIL $id: $expected is not the constant in $file"
+    fail=1
+  fi
+done
 
 zero=0x$(printf '0%.0s' {1..64})
 oft=0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f

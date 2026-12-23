@@ -6,16 +6,17 @@ import {
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
 import {IMintableBurnable} from "@layerzerolabs/oft-evm/contracts/interfaces/IMintableBurnable.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
+import {IPause} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IPause.sol";
+import {
+    ICreditRedirect
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {EtherfiMintBurnOFTAdapter} from "src/OFT/EtherfiMintBurnOFTAdapter.sol";
 import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
-import {OFTAllowlist} from "src/OFT/controls/OFTAllowlist.sol";
-import {OFTControls} from "src/OFT/controls/OFTControls.sol";
-import {LaneRateLimiter} from "src/OFT/controls/LaneRateLimiter.sol";
-import {PausableUntil} from "src/OFT/controls/PausableUntil.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ControlsTestBase} from "test/oft-controls/ControlsTestBase.sol";
 
-/// @notice Unit tests for an L2 chain: EthfiL2Token holds the allowlist, escrow and timed mint
-///         pause; the mint-burn adapter holds the lane controls.
+/// @notice Unit tests for an L2 chain: the new mint-burn adapter carries the controls; EthfiL2Token
+/// keeps its own pause on mint and burn and gets GUARDIAN_ROLE as PAUSER_ROLE's admin.
 contract L2ControlsTest is ControlsTestBase {
     EthfiL2Token internal token;
     EtherfiMintBurnOFTAdapter internal adapter;
@@ -28,6 +29,7 @@ contract L2ControlsTest is ControlsTestBase {
             _proxy(impl, abi.encodeCall(EthfiL2Token.initialize, ("ether.fi", "ETHFI", owner)))
         );
         token.initializeV2();
+        token.initializeV3();
         adapter = new EtherfiMintBurnOFTAdapter(
             address(token), IMintableBurnable(address(token)), address(endpoint), owner
         );
@@ -36,53 +38,34 @@ contract L2ControlsTest is ControlsTestBase {
         token.setMinter(app);
         adapter.setPeer(REMOTE_EID, remotePeer);
         adapter.setPeer(OTHER_EID, otherPeer);
-        adapter.setPauseUntilDuration(8 hours);
-        token.setPauseUntilDuration(8 hours);
-        token.grantRole(token.PAUSER_ROLE(), pauser);
+        token.grantRole(token.GUARDIAN_ROLE(), guardian);
         token.grantRole(token.UNPAUSER_ROLE(), unpauser);
-        token.grantRole(token.PAUSER_UNTIL_ROLE(), guardian);
-        token.grantRole(token.BLACKLISTER_ROLE(), blacklister);
         vm.stopPrank();
+        bytes32 tokenPauser = token.PAUSER_ROLE();
+        vm.prank(guardian);
+        token.grantRole(tokenPauser, pauser);
         _grantControlRoles(app);
+        _openLane(app, REMOTE_EID);
+        _openLane(app, OTHER_EID);
         _receive(app, REMOTE_EID, remotePeer, alice, 100 ether);
     }
 
-    function test_adapter_ownerIsAdminAndDelegate() public view {
+    function test_adapter_ownerAdminDelegateAndGuardian() public view {
         assertEq(adapter.owner(), owner);
         assertTrue(adapter.hasRole(adapter.DEFAULT_ADMIN_ROLE(), owner));
+        assertEq(adapter.getRoleAdmin(adapter.PAUSER_ROLE()), adapter.GUARDIAN_ROLE());
         assertEq(endpoint.delegates(app), owner);
-        assertFalse(adapter.approvalRequired());
     }
 
-    function test_defaults_sendBurnsAndReceiveMints() public {
+    function test_sendBurnsAndReceiveMints() public {
         _send(app, alice, REMOTE_EID, 10 ether);
         assertEq(token.balanceOf(alice), 90 ether);
         assertEq(token.totalSupply(), 90 ether);
     }
 
-    // F12: the token's own pauses gate mint and burn
+    // F12: the token's existing pause still gates mint and burn.
 
-    function test_tokenTimedPause_gatesMintAndBurn() public {
-        vm.prank(guardian);
-        token.pauseBridgeUntil();
-        bytes memory err =
-            abi.encodeWithSelector(PausableUntil.ContractPausedUntil.selector, token.pausedUntil());
-        vm.expectRevert(err);
-        vm.prank(app);
-        token.mint(alice, 1 ether);
-        vm.expectRevert(err);
-        vm.prank(app);
-        token.burn(alice, 1 ether);
-        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
-        vm.prank(alice);
-        token.transfer(bob, 1 ether); // transfers keep working
-
-        vm.warp(token.pausedUntil() + 1);
-        vm.prank(app);
-        token.mint(alice, 1 ether);
-    }
-
-    function test_tokenGlobalPause_gatesMintAndBurn() public {
+    function test_tokenPause_gatesMintAndBurn() public {
         vm.prank(pauser);
         token.pause();
         vm.expectRevert(abi.encodeWithSignature("EnforcedPause()"));
@@ -91,63 +74,48 @@ contract L2ControlsTest is ControlsTestBase {
         _expectReceiveRevert(
             app, REMOTE_EID, remotePeer, bob, 1 ether, abi.encodeWithSignature("EnforcedPause()")
         );
-    }
-
-    function test_tokenRevokePauser() public {
-        vm.prank(unpauser);
-        token.revokePauser(guardian);
-        assertFalse(token.hasRole(token.PAUSER_UNTIL_ROLE(), guardian));
-        vm.expectRevert(_unauthorized(guardian, token.UNPAUSER_ROLE()));
-        vm.prank(guardian);
-        token.revokePauser(pauser);
-    }
-
-    // F3 / F4 / F5 on the token
-
-    function test_tokenBlacklist_blocksTransfersAndBridgeSend() public {
-        _armBlacklist();
-        vm.prank(blacklister);
-        token.setBlacklisted(_allowlistParams(alice, true));
-        bytes memory err = abi.encodeWithSelector(
-            IAllowlist.NotAllowlisted.selector, alice, IAllowlist.AllowlistMode.Blacklist
+        _expectSendRevert(
+            app, alice, REMOTE_EID, 1 ether, abi.encodeWithSignature("EnforcedPause()")
         );
-        vm.expectRevert(err);
-        vm.prank(alice);
-        token.transfer(bob, 1 ether);
-        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
     }
 
-    function test_tokenBlacklist_bridgeCreditGoesToEscrow() public {
-        _armBlacklist();
-        vm.prank(blacklister);
-        token.setBlacklisted(_allowlistParams(bob, true));
-        (Origin memory origin, bytes32 guid, bytes memory message) =
-            _verify(app, REMOTE_EID, remotePeer, bob, 3 ether);
-        vm.expectEmit(address(token));
-        emit OFTAllowlist.CreditRedirected(bob, escrowAddr, 3 ether);
-        endpoint.lzReceive(origin, app, guid, message, "");
-        assertEq(token.balanceOf(escrowAddr), 3 ether);
-        assertEq(token.balanceOf(bob), 0);
+    function test_tokenGuardianRevokesPauser() public {
+        bytes32 pauserRole = token.PAUSER_ROLE();
+        assertEq(token.getRoleAdmin(pauserRole), token.GUARDIAN_ROLE());
+        vm.prank(guardian);
+        token.revokeRole(pauserRole, pauser);
+        vm.expectRevert(_unauthorized(pauser, pauserRole));
+        vm.prank(pauser);
+        token.pause();
+        vm.expectRevert(abi.encodeWithSignature("InvalidInitialization()"));
+        token.initializeV3();
     }
 
-    function test_tokenRecoverFunds() public {
-        _armBlacklist();
-        vm.prank(blacklister);
-        token.setBlacklisted(_allowlistParams(alice, true));
-        vm.expectRevert(_ownableUnauthorized(blacklister));
-        vm.prank(blacklister);
-        token.recoverFunds(alice, escrowAddr, 1 ether);
-        vm.prank(owner);
-        token.recoverFunds(alice, escrowAddr, 100 ether);
-        assertEq(token.balanceOf(escrowAddr), 100 ether);
-        vm.expectRevert(abi.encodeWithSelector(EthfiL2Token.CannotRecoverFrom.selector, bob));
-        vm.prank(owner);
-        token.recoverFunds(bob, escrowAddr, 0);
+    // Adapter controls
+
+    function test_adapterGlobalPause() public {
+        vm.prank(pauser);
+        adapter.pause();
+        _expectSendRevert(
+            app, alice, OTHER_EID, 1 ether, abi.encodeWithSelector(IPause.Paused.selector)
+        );
+        _expectReceiveRevert(
+            app,
+            REMOTE_EID,
+            remotePeer,
+            bob,
+            1 ether,
+            abi.encodeWithSelector(IPause.Paused.selector)
+        );
+        vm.expectRevert(_unauthorized(pauser, adapter.UNPAUSER_ROLE()));
+        vm.prank(pauser);
+        adapter.unpause();
+        vm.prank(unpauser);
+        adapter.unpause();
+        _send(app, alice, OTHER_EID, 1 ether);
     }
 
-    // Lane controls on the adapter
-
-    function test_adapterLanePauseAndGlobalPause() public {
+    function test_adapterLanePause() public {
         vm.prank(pauser);
         adapter.setLanePaused(REMOTE_EID, true);
         _expectSendRevert(
@@ -155,71 +123,56 @@ contract L2ControlsTest is ControlsTestBase {
             alice,
             REMOTE_EID,
             1 ether,
-            abi.encodeWithSelector(OFTControls.LanePaused.selector, REMOTE_EID)
+            abi.encodeWithSelector(LanePause.LanePaused.selector, REMOTE_EID)
         );
         _send(app, alice, OTHER_EID, 1 ether);
-        vm.prank(pauser);
-        adapter.pauseBridge();
-        _expectSendRevert(
-            app, alice, OTHER_EID, 1 ether, abi.encodeWithSignature("EnforcedPause()")
-        );
-        vm.expectRevert(_unauthorized(pauser, adapter.UNPAUSER_ROLE()));
-        vm.prank(pauser);
-        adapter.unpauseBridge();
     }
 
-    function test_adapterTimedPause() public {
-        vm.prank(guardian);
-        adapter.pauseBridgeUntil();
-        _expectReceiveRevert(
+    function test_adapterBlacklist_blocksSendAndRedirectsMint() public {
+        _setEscrow(app, escrowAddr);
+        vm.prank(owner);
+        adapter.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        vm.startPrank(blacklister);
+        adapter.setBlacklisted(_allowlistParams(alice, true));
+        adapter.setBlacklisted(_allowlistParams(bob, true));
+        vm.stopPrank();
+        _expectSendRevert(
             app,
+            alice,
             REMOTE_EID,
-            remotePeer,
-            bob,
             1 ether,
             abi.encodeWithSelector(
-                PausableUntil.ContractPausedUntil.selector, adapter.pausedUntil()
+                IAllowlist.NotAllowlisted.selector, alice, IAllowlist.AllowlistMode.Blacklist
             )
         );
+        (Origin memory origin, bytes32 guid, bytes memory message) =
+            _verify(app, REMOTE_EID, remotePeer, bob, 3 ether);
+        vm.expectEmit(app);
+        emit ICreditRedirect.CreditRedirected(bob, escrowAddr, 3 ether);
+        endpoint.lzReceive(origin, app, guid, message, "");
+        assertEq(token.balanceOf(escrowAddr), 3 ether);
+        assertEq(token.balanceOf(bob), 0);
     }
 
-    function test_adapterRateLimitsAndGuardianFloor() public {
-        vm.startPrank(owner);
-        adapter.setRateLimit(REMOTE_EID, true, 50 ether, 1 hours);
-        adapter.setRateLimitFloor(REMOTE_EID, true, 10 ether);
-        vm.stopPrank();
-        vm.prank(guardian);
-        adapter.lowerRateLimit(REMOTE_EID, true, 10 ether);
+    function test_adapterRateLimits() public {
+        _setLimit(app, REMOTE_EID, 50 ether, 10 ether, 1 hours);
         _expectReceiveRevert(
-            app,
-            REMOTE_EID,
-            remotePeer,
-            bob,
-            11 ether,
-            abi.encodeWithSelector(LaneRateLimiter.InboundRateLimitExceeded.selector)
+            app, REMOTE_EID, remotePeer, bob, 11 ether, _rateLimitExceeded(10 ether, 11 ether)
         );
-        vm.expectRevert(LaneRateLimiter.InvalidRateLimit.selector);
-        vm.prank(guardian);
-        adapter.lowerRateLimit(REMOTE_EID, true, 9 ether);
+        _send(app, alice, REMOTE_EID, 50 ether);
+        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, _rateLimitExceeded(0, 1 ether));
     }
 
-    function test_adapterChannelOpsAndPathwayBlock() public {
+    function test_adapterChannelOps() public {
         (Origin memory origin, bytes32 guid, bytes memory message) =
             _verify(app, REMOTE_EID, remotePeer, bob, 1 ether);
         vm.prank(nilifier);
         adapter.nilify(
             REMOTE_EID, remotePeer, origin.nonce, keccak256(abi.encodePacked(guid, message))
         );
-        vm.prank(guardian);
-        adapter.blockPathway(REMOTE_EID, true);
-        (address recv,) = endpoint.getReceiveLibrary(app, REMOTE_EID);
-        assertEq(recv, endpoint.blockedLibrary());
-    }
-
-    function _armBlacklist() private {
-        vm.startPrank(owner);
-        token.setEscrow(escrowAddr);
-        token.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
-        vm.stopPrank();
+        assertEq(
+            endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, origin.nonce),
+            bytes32(type(uint256).max)
+        );
     }
 }
