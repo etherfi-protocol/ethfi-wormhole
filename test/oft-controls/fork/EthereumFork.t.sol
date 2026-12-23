@@ -11,7 +11,7 @@ import {
     IRateLimiter
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
 import {LanePause} from "src/OFT/controls/LanePause.sol";
-import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
+import {ChainInputs, LaneLimit} from "script/oft-controls/ControlsConfig.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
 /// @notice Ethereum lockbox: Safe upgrade, state carry-over, every control against the live
@@ -65,6 +65,9 @@ contract EthereumForkTest is ForkBase {
         (address impl,) = deployer.deploy(c);
         _decide(c, impl);
         c.rateLimits = _limits(ETH_EID, 100_000 ether);
+        _fundUser(10 ether);
+        _assertUpgradeAloneBlocks(c, OFT_ADDRESS, ARB_EID);
+        _assertMissingLimitRejected(c);
         assertGt(_executeAsSafe("upgrade", c), 0);
         assertEq(address(uint160(uint256(vm.load(OFT_ADDRESS, IMPLEMENTATION_SLOT)))), impl);
         assertEq(_snapshot(), before, "state changed across the upgrade");
@@ -77,6 +80,9 @@ contract EthereumForkTest is ForkBase {
         assertEq(lockbox.creditRedirectConfig().escrow, c.safe);
         assertTrue(lockbox.hasRole(lockbox.GUARDIAN_ROLE(), HYPERNATIVE));
         assertEq(lockbox.getRoleAdmin(lockbox.PAUSER_ROLE()), lockbox.GUARDIAN_ROLE());
+        uint32[] memory lanes = _peeredEids(OFT_ADDRESS);
+        assertEq(lanes.length, 4, "Arbitrum, Optimism, Base and Scroll");
+        _assertLanesBridge(OFT_ADDRESS, lanes); // right after the upgrade batch
         assertEq(lockbox.rateLimits(AGGREGATE_INBOUND_ID).inboundLimit, 150_000 ether);
     }
 
@@ -224,6 +230,22 @@ contract EthereumForkTest is ForkBase {
                 lockbox.hasRole(keccak256("UNPAUSER_ROLE"), safe)
             )
         );
+    }
+
+    /// @dev The builder refuses to emit an upgrade batch while a live lane has no rate-limit entry.
+    function _assertMissingLimitRejected(
+        ChainInputs memory c
+    ) private {
+        LaneLimit[] memory full = c.rateLimits;
+        LaneLimit[] memory partial_ = new LaneLimit[](full.length - 1);
+        uint256 n;
+        for (uint256 i = 0; i < full.length; i++) {
+            if (full[i].id != SCROLL_EID) partial_[n++] = full[i];
+        }
+        c.rateLimits = partial_;
+        vm.expectRevert(bytes("config.json has no rate limit for id 30214"));
+        batch.build("upgrade", c);
+        c.rateLimits = full;
     }
 
     function _rateLimitExceeded(

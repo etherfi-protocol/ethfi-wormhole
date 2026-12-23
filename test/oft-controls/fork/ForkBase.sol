@@ -12,6 +12,9 @@ import {
     MessagingFee,
     MessagingReceipt
 } from "@layerzerolabs/oft-evm/contracts/interfaces/IOFT.sol";
+import {
+    IRateLimiter
+} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
 import {ChainInputs, LaneLimit, RoleHolders} from "script/oft-controls/ControlsConfig.sol";
 import {DeployControls} from "script/oft-controls/DeployControls.s.sol";
 import {UpgradeBatch} from "script/oft-controls/UpgradeBatch.s.sol";
@@ -145,6 +148,61 @@ abstract contract ForkBase is Test {
         assertEq(
             batch.build(phase, c).length, 0, string.concat(phase, ": second build is not empty")
         );
+    }
+
+    /// @dev Upgrade alone, without the rate-limit configs from the same batch, stops `eid`: an
+    ///      unconfigured LayerZero 4.0.27 id has 0 available. Runs on a snapshot and rolls it back.
+    function _assertUpgradeAloneBlocks(
+        ChainInputs memory c,
+        address app,
+        uint32 eid
+    ) internal {
+        UpgradeBatch.Call[] memory calls = batch.build("upgrade", c);
+        assertEq(calls[0].note, "upgradeToAndCall");
+        uint256 snapshot = vm.snapshot();
+        vm.prank(c.safe);
+        (bool ok,) = calls[0].target.call(calls[0].data);
+        assertTrue(ok, "upgrade call failed");
+        bytes memory closed =
+            abi.encodeWithSelector(IRateLimiter.RateLimitExceeded.selector, 0, 1 ether);
+        _expectSendRevert(app, eid, 1 ether, closed);
+        _expectReceiveRevert(app, eid, user, 1 ether, closed);
+        vm.revertTo(snapshot);
+    }
+
+    /// @dev quoteSend and send, then a verified inbound packet, on every lane in `eids`. Sends to
+    ///      Scroll already revert at the live executor (Executor_EidNotSupported) before the upgrade,
+    ///      so on that lane only the inbound path is exercised and the executor revert is checked.
+    function _assertLanesBridge(
+        address app,
+        uint32[] memory eids
+    ) internal {
+        for (uint256 i = 0; i < eids.length; i++) {
+            if (eids[i] == SCROLL_EID) {
+                vm.expectRevert(
+                    abi.encodeWithSignature("Executor_EidNotSupported(uint32)", SCROLL_EID)
+                );
+                IOFT(app).quoteSend(_sendParam(SCROLL_EID, 1 ether), false);
+            } else {
+                _send(app, eids[i], 1 ether);
+            }
+            _receive(app, eids[i], user, 1 ether);
+        }
+    }
+
+    function _peeredEids(
+        address app
+    ) internal view returns (uint32[] memory out) {
+        uint32[5] memory known = [ETH_EID, ARB_EID, OP_EID, BASE_EID, SCROLL_EID];
+        uint32[] memory tmp = new uint32[](5);
+        uint256 n;
+        for (uint256 i = 0; i < known.length; i++) {
+            if (IPeers(app).peers(known[i]) != bytes32(0)) tmp[n++] = known[i];
+        }
+        out = new uint32[](n);
+        for (uint256 i = 0; i < n; i++) {
+            out[i] = tmp[i];
+        }
     }
 
     function _assertNamespacesEmpty(

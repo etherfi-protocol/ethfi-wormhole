@@ -89,6 +89,9 @@ contract L2MigrationForkTest is ForkBase {
     function _exerciseNewAdapter(
         ChainInputs memory c
     ) private {
+        uint32[] memory lanes = _peeredEids(address(fresh));
+        assertEq(lanes.length, 3, "Ethereum, Optimism and the other L2");
+        _assertLanesBridge(address(fresh), lanes); // every configured lane works after the switch
         uint256 supply = token.totalSupply();
         _send(address(fresh), ETH_EID, 1 ether);
         assertEq(token.totalSupply(), supply - 1 ether, "send did not burn");

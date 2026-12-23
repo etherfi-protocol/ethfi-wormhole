@@ -25,9 +25,14 @@ contract OptimismForkTest is ForkBase {
         (address impl,) = deployer.deploy(c);
         _decide(c, impl);
         c.rateLimits = _limits(OP_EID, 100_000 ether);
+        deal(OFT_ADDRESS, user, 1_000 ether);
+        _assertUpgradeAloneBlocks(c, OFT_ADDRESS, ETH_EID);
         assertGt(_executeAsSafe("upgrade", c), 0);
-
         assertEq(_snapshot(c.safe), before, "state changed across the upgrade");
+        uint32[] memory lanes = _peeredEids(OFT_ADDRESS);
+        assertEq(lanes.length, 4, "Ethereum, Arbitrum, Base and Scroll");
+        _assertLanesBridge(OFT_ADDRESS, lanes); // right after the upgrade batch
+
         bytes32[] memory after_ = _loadSlots(OFT_ADDRESS);
         assertEq(after_[1], slots[1], "Ownable slot changed");
         assertEq(after_[9], slots[9], "ERC20 slot changed");
@@ -36,10 +41,10 @@ contract OptimismForkTest is ForkBase {
         assertTrue(oft.hasRole(oft.PAUSER_ROLE(), HYPERNATIVE)); // granted by the guardian bundle
         assertEq(oft.getRoleAdmin(oft.PAUSER_ROLE()), oft.GUARDIAN_ROLE());
 
-        deal(OFT_ADDRESS, user, 1_000 ether);
+        uint256 balance = oft.balanceOf(user);
         _send(OFT_ADDRESS, ETH_EID, 10 ether);
         _receive(OFT_ADDRESS, ETH_EID, user, 5 ether);
-        assertEq(oft.balanceOf(user), 995 ether);
+        assertEq(oft.balanceOf(user), balance - 5 ether);
         _exerciseControls(c);
     }
 
