@@ -1,0 +1,93 @@
+{
+  "pauseUntilDuration": "",
+  "chains": {
+    "ethereum": {
+      "chainId": 1,
+      "eid": 30101,
+      "safe": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
+      "oapp": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "implementation": "",
+      "escrow": "",
+      "allowlistMode": "",
+      "aggregateInboundLimit": "",
+      "aggregateInboundWindow": "",
+      "roles": {
+        "pauser": "",
+        "unpauser": "",
+        "pauserUntil": "",
+        "blacklister": "",
+        "whitelister": "",
+        "messageOperator": "",
+        "nilifier": "",
+        "guardian": ""
+      },
+      "rateLimits": []
+    },
+    "optimism": {
+      "chainId": 10,
+      "eid": 30111,
+      "safe": "0x764682c769CcB119349d92f1B63ee1c03d6AECFf",
+      "oapp": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "implementation": "",
+      "escrow": "",
+      "allowlistMode": "",
+      "roles": {
+        "pauser": "",
+        "unpauser": "",
+        "pauserUntil": "",
+        "blacklister": "",
+        "whitelister": "",
+        "messageOperator": "",
+        "nilifier": "",
+        "guardian": ""
+      },
+      "rateLimits": []
+    },
+    "arbitrum": {
+      "chainId": 42161,
+      "eid": 30110,
+      "safe": "0x0c6ca434756EeDF928a55EBeAf0019364B279732",
+      "token": "0x7189fb5B6504bbfF6a852B13B7B82a3c118fDc27",
+      "oldAdapter": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "newAdapter": "",
+      "implementation": "",
+      "escrow": "",
+      "allowlistMode": "",
+      "lanes": [30101, 30111, 30184],
+      "roles": {
+        "pauser": "",
+        "unpauser": "",
+        "pauserUntil": "",
+        "blacklister": "",
+        "whitelister": "",
+        "messageOperator": "",
+        "nilifier": "",
+        "guardian": ""
+      },
+      "rateLimits": []
+    },
+    "base": {
+      "chainId": 8453,
+      "eid": 30184,
+      "safe": "0x7a00657a45420044bc526B90Ad667aFfaee0A868",
+      "token": "0x6C240DDA6b5c336DF09A4D011139beAAa1eA2Aa2",
+      "oldAdapter": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "newAdapter": "",
+      "implementation": "",
+      "escrow": "",
+      "allowlistMode": "",
+      "lanes": [30101, 30111, 30110],
+      "roles": {
+        "pauser": "",
+        "unpauser": "",
+        "pauserUntil": "",
+        "blacklister": "",
+        "whitelister": "",
+        "messageOperator": "",
+        "nilifier": "",
+        "guardian": ""
+      },
+      "rateLimits": []
+    }
+  }
+}
