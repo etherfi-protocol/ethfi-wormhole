@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache 2
-pragma solidity >=0.8.8 <0.9.0;
+pragma solidity >=0.8.22 <0.9.0;
 
 import {Ownable2StepUpgradeable} from
     "openzeppelin-contracts-upgradeable/contracts/access/Ownable2StepUpgradeable.sol";
@@ -16,10 +16,13 @@ import {UUPSUpgradeable} from
 import {PausableUpgradeable} from
     "openzeppelin-contracts-upgradeable/contracts/utils/PausableUpgradeable.sol";
 import {IMintableBurnable} from "@layerzerolabs/oft-evm/contracts/interfaces/IMintableBurnable.sol";
+import {OFTAllowlist} from "src/OFT/controls/OFTAllowlist.sol";
 
 /// @title EthfiL2Token
 /// @notice A UUPS upgradeable token with access controlled minting and burning.
-/// @dev Implements IMintableBurnable for LayerZero OFT cross-chain compatibility.
+/// @dev Implements IMintableBurnable for LayerZero OFT cross-chain compatibility. The allowlist,
+/// escrow and timed pause live here, not in the mint-burn adapter, so they survive an adapter
+/// redeploy.
 contract EthfiL2Token is
     IMintableBurnable,
     UUPSUpgradeable,
@@ -28,16 +31,9 @@ contract EthfiL2Token is
     ERC20VotesUpgradeable,
     Ownable2StepUpgradeable,
     AccessControlEnumerableUpgradeable,
-    PausableUpgradeable
+    PausableUpgradeable,
+    OFTAllowlist
 {
-    // =============== Constants ==============================================================
-
-    /// @notice Role identifier for accounts that can pause the token
-    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
-
-    /// @notice Role identifier for accounts that can unpause the token
-    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
-
     // =============== Errors & Events ========================================================
 
     /// @notice Error when the caller is not the minter.
@@ -51,6 +47,12 @@ contract EthfiL2Token is
     /// @param previousMinter The previous minter address.
     /// @param newMinter The new minter address.
     event NewMinter(address previousMinter, address newMinter);
+
+    /// @notice Tokens were moved out of a blacklisted address by the owner.
+    event FundsRecovered(address indexed from, address indexed to, uint256 amount);
+
+    /// @notice `from` is not blacklisted, or the allowlist is not in Blacklist mode.
+    error CannotRecoverFrom(address from);
 
     // =============== Public Functions =======================================================
 
@@ -98,6 +100,7 @@ contract EthfiL2Token is
         }
         address previousMinter = _getMinterStorage()._minter;
         _getMinterStorage()._minter = newMinter;
+        // forge-lint: disable-next-line(reentrancy-events) storage getters use assembly, no external call
         emit NewMinter(previousMinter, newMinter);
     }
 
@@ -176,8 +179,15 @@ contract EthfiL2Token is
     /// @notice A function that will burn tokens held by the `msg.sender`.
     /// @param _from The address from which the tokens will be burned.
     /// @param _amount The amount of tokens to be burned.
-    /// @dev Can only be called when not paused
-    function burn(address _from, uint256 _amount) external onlyMinter whenNotPaused returns (bool) {
+    /// @dev Can only be called when neither pause is active, and only for an allowlisted `_from`.
+    function burn(address _from, uint256 _amount)
+        external
+        onlyMinter
+        whenNotPaused
+        whenNotPausedUntil
+        returns (bool)
+    {
+        _requireAllowlisted(_from);
         _burn(_from, _amount);
         return true;
     }
@@ -190,18 +200,53 @@ contract EthfiL2Token is
     /// @notice A function that mints new tokens to a specific account.
     /// @param _to The address where new tokens will be minted.
     /// @param _amount The amount of new tokens that will be minted.
-    /// @dev Can only be called when not paused
-    function mint(address _to, uint256 _amount) external onlyMinter whenNotPaused returns (bool) {
-        _mint(_to, _amount);
+    /// @dev Can only be called when neither pause is active. A blocked `_to` gets nothing: the
+    /// tokens are minted to the escrow, so a bridge message to a blocked address still executes.
+    function mint(address _to, uint256 _amount)
+        external
+        onlyMinter
+        whenNotPaused
+        whenNotPausedUntil
+        returns (bool)
+    {
+        _mint(_redirectCredit(_to, _amount), _amount);
         return true;
+    }
+
+    /// @notice Moves tokens out of a blacklisted address. Only works in Blacklist mode.
+    function recoverFunds(address _from, address _to, uint256 _amount) external onlyOwner {
+        if (allowlistMode() != AllowlistMode.Blacklist || !isBlacklisted(_from)) {
+            revert CannotRecoverFrom(_from);
+        }
+        if (_to == address(0)) revert ERC20InvalidReceiver(address(0));
+        ERC20VotesUpgradeable._update(_from, _to, _amount);
+        // forge-lint: disable-next-line(reentrancy-events) storage getters use assembly, no external call
+        emit FundsRecovered(_from, _to, _amount);
     }
 
     function _authorizeUpgrade(address /* newImplementation */ ) internal view override onlyOwner {}
 
+    /// @dev Transfers need both sides allowlisted. Mints and burns are checked in mint and burn.
     function _update(address from, address to, uint256 value)
         internal
         override(ERC20Upgradeable, ERC20VotesUpgradeable)
     {
+        if (from != address(0) && to != address(0)) {
+            _requireAllowlisted(from);
+            _requireAllowlisted(to);
+        }
         super._update(from, to, value);
+    }
+
+    function _checkControlOwner() internal view override {
+        _checkOwner();
+    }
+
+    function _checkControlRole(bytes32 role) internal view override {
+        _checkRole(role);
+    }
+
+    function _revokeControlRole(bytes32 role, address account) internal override {
+        _revokeRole(role, account);
     }
 }
