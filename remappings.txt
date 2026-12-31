@@ -1,4 +1,6 @@
 @wormhole-foundation/native_token_transfer=lib/example-native-token-transfers/evm/src
+@openzeppelin/contracts/=lib/lz-address-book/lib/openzeppelin-contracts/contracts/
+@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/
 @openzeppelin/foundry-upgrades/=lib/openzeppelin-foundry-upgrades/src/
 lz-address-book/=lib/lz-address-book/src/
 @layerzerolabs/lz-evm-protocol-v2/=lib/lz-address-book/lib/LayerZero-v2/packages/layerzero-v2/evm/protocol/
