@@ -6,6 +6,9 @@
   evm_version = "cancun"
   extra_output = ["storageLayout"]
   ffi = true
+  # With isolation, local deployments inside a script fail on forks of OP Stack chains. Tests that need
+  # cold storage turn it on themselves.
+  isolate = false
   libs = ["lib"]
   optimizer = true
   optimizer_runs = 200
