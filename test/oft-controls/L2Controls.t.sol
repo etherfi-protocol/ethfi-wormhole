@@ -197,4 +197,8 @@ contract L2ControlsTest is ControlsTestBase {
             bytes32(type(uint256).max)
         );
     }
+
+    function test_adapterLaneLimit_changeSettlesUsageFirst() public {
+        _checkLimitChangeSettlesUsage(app);
+    }
 }

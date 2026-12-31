@@ -290,6 +290,10 @@ contract LockboxControlsTest is ControlsTestBase {
         assertEq(token.balanceOf(bob), 14 ether);
     }
 
+    function test_laneLimit_changeSettlesUsageFirst() public {
+        _checkLimitChangeSettlesUsage(app);
+    }
+
     function test_laneLimit_zeroLimitClosesLane() public {
         _setLimit(app, REMOTE_EID, 0, 0, 1 hours);
         _expectSendRevert(app, alice, REMOTE_EID, 1 ether, _rateLimitExceeded(0, 1 ether));

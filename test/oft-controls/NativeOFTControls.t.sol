@@ -135,4 +135,8 @@ contract NativeOFTControlsTest is ControlsTestBase {
         vm.prank(pauser);
         oft.setLanePaused(REMOTE_EID, true);
     }
+
+    function test_laneLimit_changeSettlesUsageFirst() public {
+        _checkLimitChangeSettlesUsage(app);
+    }
 }

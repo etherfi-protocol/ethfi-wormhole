@@ -241,6 +241,23 @@ abstract contract ControlsTestBase is Test {
         endpoint.lzReceive(origin, app, guid, message, "");
     }
 
+    /// @dev A lower limit keeps what half a window already freed at the old rate.
+    function _checkLimitChangeSettlesUsage(
+        address app
+    ) internal {
+        _setLimit(app, REMOTE_EID, 100 ether, 100 ether, 1 hours);
+        _send(app, alice, REMOTE_EID, 80 ether);
+        _receive(app, REMOTE_EID, remotePeer, bob, 80 ether);
+        vm.warp(block.timestamp + 30 minutes);
+        _setLimit(app, REMOTE_EID, 40 ether, 40 ether, 1 hours);
+        (uint256 sent, uint256 canSend, uint256 received, uint256 canReceive) =
+            OFTControls(app).getRateLimitUsages(REMOTE_EID);
+        assertEq(sent, 30 ether, "80 sent minus 50 freed");
+        assertEq(received, 30 ether);
+        assertEq(canSend, 10 ether);
+        assertEq(canReceive, 10 ether);
+    }
+
     /// @dev Pausing lane 0 stops sends and receipts on every lane, and unpausing it restores them.
     function _checkAllLanesPause(
         address app

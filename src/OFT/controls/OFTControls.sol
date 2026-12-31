@@ -91,10 +91,14 @@ abstract contract OFTControls is
         _setCreditRedirectConfig(config);
     }
 
+    /// @notice Settles each id's usage at its old rate before the new limit and window apply.
     function setRateLimitConfigs(
         SetRateLimitConfigParam[] calldata params
     ) external {
         _checkControlOwner();
+        for (uint256 i = 0; i < params.length; ++i) {
+            _checkpointRateLimit(params[i].id);
+        }
         _setRateLimitConfigs(params);
     }
 
