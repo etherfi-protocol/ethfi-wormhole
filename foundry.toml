@@ -1,5 +1,8 @@
 [profile.default]
   build_info = true
+  # Scripts compare deployed code with `type(X).creationCode`. Linking it dynamically can leave an old
+  # copy inside a script after a contract changes.
+  dynamic_test_linking = false
   evm_version = "cancun"
   extra_output = ["storageLayout"]
   ffi = true
