@@ -29,7 +29,10 @@ import {LaneReads} from "script/oft-controls/LaneReads.sol";
 /// undoing a later one. Freeze and switch refuse to build until the upgrade phase has nothing left.
 ///
 /// FOUNDRY_PROFILE=oft-controls PHASE=upgrade TARGET_CHAIN=ethereum forge script \
-///   script/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
+///   script/oft-controls/UpgradeBatch.s.sol
+///
+/// Forks the chain from the RPC variable in config.json. Do not pass --rpc-url: forge 1.8.3 crashes
+/// when a script that starts on Optimism or Base also reads another chain.
 ///
 /// Simulates the batch on the fork, then writes output/oft-controls/<chain>-<phase>.json for the chain
 /// Safe and, when another account is the guardian and must grant PAUSER_ROLE,
@@ -43,8 +46,10 @@ contract UpgradeBatch is AdapterCopy {
 
         string memory json = vm.readFile(vm.envOr("OFT_CONTROLS_CONFIG", DEFAULT_CONFIG));
         ChainInputs memory c = _loadChainWithLimits(json, name);
-        require(block.chainid == c.chainId, "RPC chain id does not match TARGET_CHAIN");
+        vm.createSelectFork(vm.envString(c.rpcVar));
+        require(block.chainid == c.chainId, string.concat(c.rpcVar, " is for another chain"));
         if (c.eid != SCROLL_EID) checkLanePairs(json);
+        if (_is(phase, "upgrade") && c.oapp != address(0)) _requireScrollFits(json);
         if (_is(phase, "switch")) _requireDrained();
 
         Call[] memory out = build(phase, c);
@@ -284,6 +289,20 @@ contract UpgradeBatch is AdapterCopy {
             LaneReads.verifiedPending(ep, app, eid, IControlsApp(app).peers(eid)) == 0,
             _note("messages are verified but not executed from", eid)
         );
+    }
+
+    /// @dev Reads the ETHFI supply on Scroll. Needs the Scroll RPC URL.
+    function _requireScrollFits(
+        string memory json
+    ) private {
+        uint256 here = vm.activeFork();
+        ChainInputs memory scroll = _loadChain(json, "scroll");
+        vm.createSelectFork(vm.envString(scroll.rpcVar));
+        require(block.chainid == scroll.chainId, "the Scroll RPC is for another chain");
+        uint256 supply = _readUint(scroll.token, abi.encodeWithSignature("totalSupply()"));
+        require(supply != 0, "cannot read the ETHFI supply on Scroll");
+        vm.selectFork(here);
+        checkScrollSupply(json, supply);
     }
 
     /// @dev Both ends of every pathway. Needs the RPC URL of all five chains.

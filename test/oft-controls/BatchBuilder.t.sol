@@ -9,6 +9,7 @@ import {EtherfiMintBurnOFTAdapter} from "src/OFT/EtherfiMintBurnOFTAdapter.sol";
 import {EtherfiOFTAdapterUpgradeable} from "src/OFT/EtherfiOFTAdapterUpgradeable.sol";
 import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
 import {BatchBase} from "script/oft-controls/BatchBase.sol";
+import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {ERC20Mock} from "test/mocks/ERC20Mock.sol";
 import {BuilderTestBase} from "test/oft-controls/BuilderTestBase.sol";
 
@@ -190,15 +191,15 @@ contract BatchBuilderEthereumTest is BuilderTestBase {
     // output
 
     function test_run_removesOldFilesWhenTheBuildFails() public {
-        string memory base = string.concat(DIR, "/run/ethereum-upgrade");
+        string memory base = string.concat(DIR, "/run/missing-upgrade");
         vm.createDir(string.concat(DIR, "/run"), true);
         vm.writeFile(string.concat(base, ".json"), "old");
         vm.writeFile(string.concat(base, "-guardian.json"), "old");
         vm.setEnv("OFT_CONTROLS_OUT", string.concat(DIR, "/run"));
         vm.setEnv("PHASE", "upgrade");
-        vm.setEnv("TARGET_CHAIN", "ethereum");
+        vm.setEnv("TARGET_CHAIN", "missing");
         vm.setEnv("OFT_CONTROLS_CONFIG", "test/oft-controls/config.test.json");
-        vm.expectRevert(bytes("RPC chain id does not match TARGET_CHAIN"));
+        vm.expectRevert(); // config.json has no such chain
         batch.run();
         assertFalse(vm.isFile(string.concat(base, ".json")));
         assertFalse(vm.isFile(string.concat(base, "-guardian.json")));
@@ -377,7 +378,29 @@ contract ControlsConfigTest is BuilderTestBase {
         batch.loadChain(_json("1", "", "1", "1"), "ethereum");
     }
 
-    /// @dev The rate-limit amounts are not read here: config.json may still have empty ones.
+    function test_scrollSupply_fitsTheInboundLimits() public {
+        string memory json = vm.readFile("script/oft-controls/config.json");
+        batch.checkScrollSupply(json, 25_000 ether);
+        vm.expectRevert(bytes("inbound limit from Scroll is below its supply on ethereum"));
+        batch.checkScrollSupply(json, 25_000 ether + 1);
+    }
+
+    /// @dev The limits in config.json pass every check of the builder.
+    function test_committedConfig_limitsBuild() public {
+        string memory json = vm.readFile("script/oft-controls/config.json");
+        batch.checkLanePairs(json);
+        ChainInputs memory committed = batch.loadChain(json, "ethereum");
+        delete c.rateLimits;
+        for (uint256 i = 0; i < committed.rateLimits.length; i++) {
+            c.rateLimits.push(committed.rateLimits[i]);
+        }
+        _execute("upgrade");
+        EtherfiOFTAdapterUpgradeable app = EtherfiOFTAdapterUpgradeable(c.oapp);
+        assertEq(app.rateLimits(OP_EID).inboundLimit, 1_500_000 ether);
+        assertEq(app.rateLimits(OP_EID).outboundLimit, 2_500_000 ether);
+        assertEq(app.rateLimits(AGGREGATE_ID).inboundLimit, 1_750_000 ether);
+    }
+
     function test_committedConfig_hasTheAgreedRoles() public view {
         string memory json = vm.readFile("script/oft-controls/config.json");
         for (uint256 i = 0; i < names.length; i++) {

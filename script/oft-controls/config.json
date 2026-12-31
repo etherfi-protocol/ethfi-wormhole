@@ -1,5 +1,5 @@
 {
-  "_rateLimits": "Amounts are wei strings, windows are seconds as strings. Every lane needs all fields. Id 4294967296 on Ethereum is the aggregate inbound limit: its outbound fields are 0. Rules the builder enforces: an outbound limit is not above the inbound limit on the other chain, the aggregate is not below any inbound lane limit, and a window is 1 second to 30 days.",
+  "_rateLimits": "Amounts are wei strings, windows are seconds as strings. Every lane needs all fields. Id 4294967296 on Ethereum is the aggregate inbound limit: its outbound fields are 0. Rules the builder enforces: an outbound limit is not above the inbound limit on the other chain, the aggregate is not below any inbound lane limit, the inbound limits from Scroll cover its whole supply, and a window is 1 second to 30 days.",
   "_roles": "Every role takes a list of addresses, except guardian, which is one address.",
   "chains": {
     "ethereum": {
@@ -36,38 +36,38 @@
       "rateLimits": [
         {
           "id": "30110",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30111",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "2500000000000000000000000",
+          "inboundLimit": "1500000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30184",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30214",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "25000000000000000000000",
+          "inboundLimit": "25000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "4294967296",
           "outboundLimit": "0",
-          "inboundLimit": "",
+          "inboundLimit": "1750000000000000000000000",
           "outboundWindow": "0",
-          "inboundWindow": ""
+          "inboundWindow": "86400"
         }
       ]
     },
@@ -105,31 +105,31 @@
       "rateLimits": [
         {
           "id": "30101",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "1500000000000000000000000",
+          "inboundLimit": "2500000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30110",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30184",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30214",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "25000000000000000000000",
+          "inboundLimit": "25000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         }
       ]
     },
@@ -174,24 +174,24 @@
       "rateLimits": [
         {
           "id": "30101",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30111",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30184",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         }
       ]
     },
@@ -236,24 +236,24 @@
       "rateLimits": [
         {
           "id": "30101",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30111",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         },
         {
           "id": "30110",
-          "outboundLimit": "",
-          "inboundLimit": "",
-          "outboundWindow": "",
-          "inboundWindow": ""
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
         }
       ]
     },

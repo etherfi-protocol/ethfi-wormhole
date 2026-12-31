@@ -80,7 +80,7 @@ abstract contract ControlsConfig is Script {
 
     /// @notice A source chain must not send more than the destination accepts in one window: a message
     ///         above the inbound limit would wait until the destination Safe raises it. Scroll has no
-    ///         controls, so its lanes have no counterpart to compare with.
+    ///         controls, so checkScrollSupply covers its lanes.
     function checkLanePairs(
         string memory json
     ) public view {
@@ -105,6 +105,20 @@ abstract contract ControlsConfig is Script {
                     )
                 );
             }
+        }
+    }
+
+    /// @notice Scroll has no outbound limit, so the largest message it can send is its whole supply.
+    function checkScrollSupply(
+        string memory json,
+        uint256 supply
+    ) public view {
+        string[2] memory names = ["ethereum", "optimism"];
+        for (uint256 i = 0; i < names.length; i++) {
+            require(
+                supply <= _limitOf(_loadChainWithLimits(json, names[i]), SCROLL_EID).inboundLimit,
+                string.concat("inbound limit from Scroll is below its supply on ", names[i])
+            );
         }
     }
 
