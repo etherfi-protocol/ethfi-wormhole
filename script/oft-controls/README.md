@@ -23,7 +23,7 @@ Terms used below:
 ## Prerequisites
 
 - RPC URLs in `MAINNET_RPC_URL`, `OP_RPC`, `ARBITRUM_RPC`, `BASE_RPC` and `SCROLL_RPC_URL`. The drain
-  check and the switch phase need all five.
+  check and the switch phase need all five. The Ethereum and Optimism upgrade batches also read Scroll.
 - `npm ci --ignore-scripts`, for the pinned LayerZero packages.
 - `export FOUNDRY_PROFILE=oft-controls` for every command in this file. Deploy and build the batches from
   the same commit. The builder compares the deployed code with your local build and stops when they
@@ -44,7 +44,8 @@ Terms used below:
 
 Limits also have to agree across chains. An outbound limit may not be above the inbound limit on the
 other side, because the message would wait there until the Safe raises that limit. Scroll has no limits of
-its own, so nothing is compared for Scroll.
+its own, so its largest possible message is its whole ETHFI supply. The builder reads that supply and
+requires the inbound limits from Scroll to cover it.
 
 On Ethereum, id `4294967296` is the aggregate limit: the most ETHFI that all lanes together can release
 in one window. It may not be below the inbound limit of any lane.
@@ -54,12 +55,42 @@ room, so users who bridge back and forth use it up. When it is full, releases on
 well above the normal flow, alert on `getRateLimitUsages(4294967296)`, and retry waiting messages with
 `endpoint.lzReceive` once room returns.
 
+### How the limits were chosen
+
+The limits in `config.json` were set on 2026-12-31. They come from every ETHFI bridge transfer in the 180
+days before that date, from 2026-07-04 to 2026-12-31. Every window is 24 hours.
+
+If these limits had been live for those 180 days, they would have refused two transfers. Both went from
+Optimism to Ethereum on the same day, one of 3,500,000 ETHFI and one of 2,000,000 ETHFI. The limit on that
+lane is 1,500,000 ETHFI in 24 hours. No other lane would have used more than 65% of its limit.
+
+The aggregate limit on Ethereum is 1,750,000 ETHFI in 24 hours. That is above the largest lane limit,
+1,500,000, and below the 1,875,000 that all inbound lane limits add up to. The Scroll limits are 25,000
+ETHFI in 24 hours. Scroll held 13,821 ETHFI on that date, so every holder there can leave.
+
+A transfer above a lane's limit reverts on the source chain. The sender splits it into smaller transfers
+over several days, or the Safe raises the limit first.
+
+To change a limit:
+
+1. Edit `config.json`. Change the outbound limit on the source chain and the inbound limit on the
+   destination chain together.
+2. Build the `upgrade` batch for both chains, with the deployed contract code checked out. After the
+   rollout it contains only the changed limits.
+3. When you raise a limit, execute the destination batch first. When you lower one, execute the source
+   batch first.
+4. Update the numbers and the date in this section.
+
+A change keeps the room that the old limit has already freed: the contract settles current usage at the old
+rate before the new limit applies.
+
 ## Rollout
 
-Build every batch with this command. `<rpc>` is the RPC URL of `<chain>`:
+Build every batch with this command. It takes the RPC URL from the variable that `config.json` names, so
+do not add `--rpc-url`:
 
 ```
-PHASE=<phase> TARGET_CHAIN=<chain> forge script script/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
+PHASE=<phase> TARGET_CHAIN=<chain> forge script script/oft-controls/UpgradeBatch.s.sol
 ```
 
 The builder reads live state, simulates the batch from its real signer, and then writes
@@ -137,7 +168,8 @@ that chain on every other chain.
 To stop every lane at once, send the `setLanePaused(0, true)` call that the script prints for each
 contract.
 
-Before the rollout, the live contracts have no lane pause. The script then lists the chain as
+Today's contracts have no lane pause. Ethereum and Optimism get it with the `upgrade` batch, Arbitrum and
+Base with the `switch` batch, and Scroll not at all. Until then the script lists the chain as
 `not upgraded`, and step 2 is `pauseBridge()` on Ethereum or `pause()` on the L2 token. Both stop every
 lane on that chain. The Optimism contract has no pause before its upgrade, so step 3 is the only step
 there.
@@ -156,6 +188,6 @@ To undo, from the chain Safe:
 3. Set them on the closed lane with `endpoint.setSendLibrary(contract, eid, library)` and
    `endpoint.setReceiveLibrary(contract, eid, library, 0)`. The verifier settings of the lane are still in
    place.
-4. Call `setLanePaused(eid, false)`. Before the rollout, call `unpauseBridge()` on Ethereum or `unpause()`
-   on the L2 token instead.
+4. Call `setLanePaused(eid, false)`. On a chain listed as `not upgraded`, call `unpauseBridge()` on Ethereum
+   or `unpause()` on the L2 token instead.
 5. Retry messages that failed while the lane was paused, with `endpoint.lzReceive`.
