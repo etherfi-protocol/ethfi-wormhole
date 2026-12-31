@@ -6,6 +6,9 @@ import {
     IMessageLib,
     MessageLibType
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLib.sol";
+import {
+    SetConfigParam
+} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/IMessageLibManager.sol";
 import {Packet} from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ISendLib.sol";
 import {
     MessagingFee
@@ -14,12 +17,52 @@ import {
     PacketV1Codec
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/messagelib/libs/PacketV1Codec.sol";
 
-/// @notice Minimal send and receive library for unit tests. Sends charge a flat native fee. Tests
+/// @notice Minimal send and receive library for unit tests. Sends charge a flat native fee. It stores
+///         ULN and executor configs so the batch builder can copy them. Tests
 ///         verify inbound packets by calling the endpoint's verify while pranking this library.
 contract TestMessageLib is ERC165 {
     uint256 public constant NATIVE_FEE = 100;
 
+    struct UlnConfig {
+        uint64 confirmations;
+        uint8 requiredDVNCount;
+        uint8 optionalDVNCount;
+        uint8 optionalDVNThreshold;
+        address[] requiredDVNs;
+        address[] optionalDVNs;
+    }
+
+    struct ExecutorConfig {
+        uint32 maxMessageSize;
+        address executor;
+    }
+
+    mapping(address oapp => mapping(uint32 eid => UlnConfig)) private ulnConfigs;
+    mapping(address oapp => mapping(uint32 eid => ExecutorConfig)) public executorConfigs;
+
     receive() external payable {}
+
+    /// @dev Same config types and encoding as LayerZero's ULN libraries: 1 executor, 2 ULN.
+    function setConfig(
+        address oapp,
+        SetConfigParam[] calldata params
+    ) external {
+        for (uint256 i = 0; i < params.length; i++) {
+            if (params[i].configType == 1) {
+                executorConfigs[oapp][params[i].eid] =
+                    abi.decode(params[i].config, (ExecutorConfig));
+            } else {
+                ulnConfigs[oapp][params[i].eid] = abi.decode(params[i].config, (UlnConfig));
+            }
+        }
+    }
+
+    function getAppUlnConfig(
+        address oapp,
+        uint32 eid
+    ) external view returns (UlnConfig memory) {
+        return ulnConfigs[oapp][eid];
+    }
 
     function supportsInterface(
         bytes4 interfaceId

@@ -1,30 +1,27 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Script, console} from "forge-std/Script.sol";
 import {
     ILayerZeroEndpointV2
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {Script, console} from "forge-std/Script.sol";
+import {IPeers, LaneReads} from "script/oft-controls/LaneReads.sol";
 
-/// @notice Read-only gate between the freeze and switch phases. For every pathway into or out of
-///         the old Arbitrum and Base adapters it compares the source outbound nonce with the
-///         destination inbound state, and reverts while any message is unverified or verified but
-///         not executed. Every ETHFI OApp in scope sits at the same address on every chain. Scroll
-///         is checked when SCROLL_RPC_URL is set, because the Scroll adapter still peers the old
-///         adapters.
+/// @notice Read-only gate between the freeze and switch phases. For every pathway into or out of the
+///         old Arbitrum and Base adapters it checks that the source can no longer send and that every
+///         message ever sent has executed on the destination. It reverts otherwise. Every ETHFI OApp
+///         in scope sits at the same address on every chain, Scroll included.
 ///
 ///   forge script script/oft-controls/CheckDrain.s.sol
 ///
-/// Reads MAINNET_RPC_URL, OP_RPC, ARBITRUM_RPC, BASE_RPC and optionally SCROLL_RPC_URL. Sends
-/// nothing.
+/// Reads MAINNET_RPC_URL, OP_RPC, ARBITRUM_RPC, BASE_RPC and SCROLL_RPC_URL. All five are required.
+/// Sends nothing. The switch phase of UpgradeBatch runs it too.
 contract CheckDrain is Script {
     address internal constant APP = 0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f;
     ILayerZeroEndpointV2 internal constant ENDPOINT =
         ILayerZeroEndpointV2(0x1a44076050125825900e736c501f859c50fE728c);
     uint32 internal constant ARBITRUM_EID = 30110;
     uint32 internal constant BASE_EID = 30184;
-    /// @dev How far below the lazy nonce to look for packets executed out of order.
-    uint64 internal constant LOOKBACK = 50;
 
     struct ChainFork {
         string name;
@@ -33,39 +30,45 @@ contract CheckDrain is Script {
     }
 
     function run() external {
-        ChainFork[] memory chains = _chains();
+        ChainFork[5] memory chains = _chains();
+        uint256 open;
         uint256 pending;
         for (uint256 s = 0; s < chains.length; s++) {
             for (uint256 d = 0; d < chains.length; d++) {
                 if (s == d || !_inScope(chains[s].eid, chains[d].eid)) continue;
-                pending += _check(chains[s], chains[d]);
+                (bool canSend, uint256 waiting) = _check(chains[s], chains[d]);
+                if (canSend) open++;
+                pending += waiting;
             }
         }
+        require(open == 0, "some sources can still send: finish the scroll and freeze phases");
         require(pending == 0, "messages still in flight: do not run the switch phase yet");
         console.log("All pathways into and out of the old Arbitrum and Base adapters are drained");
     }
 
+    /// @dev A message is pending from the moment it is sent until it executes: not verified yet
+    ///      (above the verified nonce), or verified with its payload hash still stored.
     function _check(
         ChainFork memory src,
         ChainFork memory dst
-    ) internal returns (uint256 pending) {
+    ) private returns (bool canSend, uint256 pending) {
         bytes32 app = bytes32(uint256(uint160(APP)));
         vm.selectFork(src.fork);
         uint64 sent = ENDPOINT.outboundNonce(APP, dst.eid, app);
+        // After the switch Ethereum and Optimism send to the new adapters, which is another pathway.
+        canSend =
+            IPeers(APP).peers(dst.eid) == app && !LaneReads.sendBlocked(ENDPOINT, APP, dst.eid);
         vm.selectFork(dst.fork);
         uint64 verified = ENDPOINT.inboundNonce(APP, src.eid, app);
-        uint64 lazy = ENDPOINT.lazyInboundNonce(APP, src.eid, app);
         pending = sent > verified ? sent - verified : 0;
-        uint64 from = lazy > LOOKBACK ? lazy - LOOKBACK : 1;
-        for (uint64 n = from; n <= verified; n++) {
-            if (ENDPOINT.inboundPayloadHash(APP, src.eid, app, n) != bytes32(0)) pending++;
-        }
+        pending += LaneReads.verifiedPending(ENDPOINT, APP, src.eid, app);
         console.log(
             string.concat(
                 src.name,
                 " -> ",
                 dst.name,
-                ": sent ",
+                canSend ? ": OPEN" : ": closed",
+                ", sent ",
                 vm.toString(sent),
                 ", verified ",
                 vm.toString(verified),
@@ -78,20 +81,26 @@ contract CheckDrain is Script {
     function _inScope(
         uint32 src,
         uint32 dst
-    ) internal pure returns (bool) {
+    ) private pure returns (bool) {
         return src == ARBITRUM_EID || src == BASE_EID || dst == ARBITRUM_EID || dst == BASE_EID;
     }
 
-    function _chains() internal returns (ChainFork[] memory chains) {
-        bool scroll = bytes(vm.envOr("SCROLL_RPC_URL", string(""))).length != 0;
-        chains = new ChainFork[](scroll ? 5 : 4);
-        chains[0] = ChainFork("ethereum", 30101, vm.createFork(vm.envString("MAINNET_RPC_URL")));
-        chains[1] = ChainFork("optimism", 30111, vm.createFork(vm.envString("OP_RPC")));
-        uint256 arbitrum = vm.createFork(vm.envString("ARBITRUM_RPC"));
-        chains[2] = ChainFork("arbitrum", ARBITRUM_EID, arbitrum);
-        chains[3] = ChainFork("base", BASE_EID, vm.createFork(vm.envString("BASE_RPC")));
-        if (scroll) {
-            chains[4] = ChainFork("scroll", 30214, vm.createFork(vm.envString("SCROLL_RPC_URL")));
-        }
+    function _chains() private returns (ChainFork[5] memory chains) {
+        chains[0] = _chain("ethereum", 30101, "MAINNET_RPC_URL");
+        chains[1] = _chain("optimism", 30111, "OP_RPC");
+        chains[2] = _chain("arbitrum", ARBITRUM_EID, "ARBITRUM_RPC");
+        chains[3] = _chain("base", BASE_EID, "BASE_RPC");
+        chains[4] = _chain("scroll", 30214, "SCROLL_RPC_URL");
+    }
+
+    /// @dev Reverts when the RPC variable is unset or points at another chain.
+    function _chain(
+        string memory name,
+        uint32 eid,
+        string memory rpcVar
+    ) private returns (ChainFork memory) {
+        uint256 fork = vm.createSelectFork(vm.envString(rpcVar));
+        require(ENDPOINT.eid() == eid, string.concat(rpcVar, " is not an RPC for ", name));
+        return ChainFork(name, eid, fork);
     }
 }

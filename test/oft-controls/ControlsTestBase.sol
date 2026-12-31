@@ -54,12 +54,20 @@ abstract contract ControlsTestBase is Test {
     uint256 private guidCounter;
 
     function _deployEndpoint() internal {
+        uint32[] memory eids = new uint32[](2);
+        (eids[0], eids[1]) = (REMOTE_EID, OTHER_EID);
+        _deployEndpoint(LOCAL_EID, eids);
+    }
+
+    function _deployEndpoint(
+        uint32 localEid,
+        uint32[] memory eids
+    ) internal {
         // A realistic clock, so the rate-limit windows start from a nonzero time.
         vm.warp(1_766_000_000);
-        endpoint = new EndpointV2Mock(LOCAL_EID, address(this));
+        endpoint = new EndpointV2Mock(localEid, address(this));
         msgLib = new TestMessageLib();
         endpoint.registerLibrary(address(msgLib));
-        uint32[2] memory eids = [REMOTE_EID, OTHER_EID];
         for (uint256 i = 0; i < eids.length; i++) {
             endpoint.setDefaultSendLibrary(eids[i], address(msgLib));
             endpoint.setDefaultReceiveLibrary(eids[i], address(msgLib), 0);

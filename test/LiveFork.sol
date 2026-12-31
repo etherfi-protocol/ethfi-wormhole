@@ -26,7 +26,7 @@ abstract contract LiveFork is Test, NttConstants {
     }
 
     function _forkScroll() internal {
-        _fork("SCROLL_RPC", "https://rpc.scroll.io", 534352);
+        _fork("SCROLL_RPC_URL", "https://rpc.scroll.io", 534352);
     }
 
     function _fork(

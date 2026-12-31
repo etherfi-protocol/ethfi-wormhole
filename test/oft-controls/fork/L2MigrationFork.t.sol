@@ -7,6 +7,7 @@ import {EtherfiMintBurnOFTAdapter} from "src/OFT/EtherfiMintBurnOFTAdapter.sol";
 import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
 import {IPause} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IPause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
+import {LaneReads} from "script/oft-controls/LaneReads.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
 /// @notice Arbitrum and Base: Safe upgrade of EthfiL2Token, deploy and configure the replacement
@@ -43,13 +44,13 @@ contract L2MigrationForkTest is ForkBase {
 
         (address impl, address adapter) = deployer.deploy(c);
         fresh = EtherfiMintBurnOFTAdapter(adapter);
-        _decide(c, impl);
+        c.implementation = impl;
         c.newAdapter = adapter;
         c.newAdapters[c.eid == ARB_EID ? 0 : 1] = adapter;
+        _assertBadInputsRejected(c, otherL2);
         c.newAdapters[c.eid == ARB_EID ? 1 : 0] = otherNewAdapter;
-        c.rateLimits = _limits(c.eid, 100_000 ether);
 
-        assertGt(_executeAsSafe("upgrade", c), 0);
+        assertGt(_execute("upgrade", c), 0);
         assertEq(_tokenSnapshot(c), before, "token state changed across the upgrade");
         bytes32[] memory after_ = _loadSlots(c.token);
         assertEq(uint256(after_[0]), 3, "initialized version");
@@ -63,19 +64,52 @@ contract L2MigrationForkTest is ForkBase {
         _exerciseNewAdapter(c);
     }
 
+    /// @dev Each bad input stops the build. The other chain's new adapter is not set yet here.
+    function _assertBadInputsRejected(
+        ChainInputs memory c,
+        uint32 otherL2
+    ) private {
+        vm.expectRevert(
+            bytes(
+                string.concat(
+                    "config: newAdapter not set for chain ", vm.toString(uint256(otherL2))
+                )
+            )
+        );
+        batch.build("upgrade", c);
+
+        uint32[] memory lanes = c.lanes;
+        c.lanes = new uint32[](2);
+        (c.lanes[0], c.lanes[1]) = (ETH_EID, otherL2);
+        vm.expectRevert(bytes("live lane is missing from lanes in config.json: 30111"));
+        batch.build("upgrade", c);
+        c.lanes = lanes;
+
+        address good = c.newAdapter;
+        c.newAdapters[c.eid == ARB_EID ? 0 : 1] = c.oldAdapter;
+        vm.expectRevert(
+            bytes("newAdapter: code differs from the local build of this commit and profile")
+        );
+        batch.build("upgrade", c);
+        c.newAdapters[c.eid == ARB_EID ? 0 : 1] = good;
+    }
+
     function _freezeAndSwitch(
         ChainInputs memory c
     ) private {
-        vm.expectRevert(bytes("old adapter still sends: run the freeze phase first"));
+        vm.expectRevert(bytes("lane still sends, run the freeze phase first: 30101"));
         batch.build("switch", c);
-        assertGt(_executeAsSafe("freeze", c), 0);
+        assertEq(_execute("freeze", c), 4); // every live lane, Scroll included
+        _assertNothingLeft("upgrade", c);
         vm.expectRevert(Errors.LZ_NotImplemented.selector);
         EtherfiMintBurnOFTAdapter(c.oldAdapter).quoteSend(_sendParam(ETH_EID, 1 ether), false);
         // in-flight messages still land before the switch
         _receive(c.oldAdapter, ETH_EID, user, 2 ether);
         assertEq(token.balanceOf(user), 2 ether);
 
-        assertEq(_executeAsSafe("switch", c), 1);
+        assertEq(_execute("switch", c), 1);
+        _assertNothingLeft("upgrade", c);
+        _assertNothingLeft("freeze", c);
         assertEq(token.minter(), address(fresh));
         _expectReceiveRevert(
             c.oldAdapter,
@@ -89,7 +123,7 @@ contract L2MigrationForkTest is ForkBase {
     function _exerciseNewAdapter(
         ChainInputs memory c
     ) private {
-        uint32[] memory lanes = _peeredEids(address(fresh));
+        uint32[] memory lanes = LaneReads.livePeers(address(fresh));
         assertEq(lanes.length, 3, "Ethereum, Optimism and the other L2");
         _assertLanesBridge(address(fresh), lanes); // every configured lane works after the switch
         uint256 supply = token.totalSupply();
@@ -107,7 +141,7 @@ contract L2MigrationForkTest is ForkBase {
         vm.prank(c.safe);
         token.unpause();
 
-        // Global pause on the adapter (LayerZero PauseBaseUpgradeable), PAUSER from the guardian bundle.
+        // Global pause on the adapter (LayerZero PauseBaseUpgradeable).
         vm.prank(HYPERNATIVE);
         fresh.pause();
         _expectSendRevert(
@@ -129,7 +163,7 @@ contract L2MigrationForkTest is ForkBase {
         // F11 on the token and the adapter: the guardian revokes pausers with revokeRole.
         bytes32 pauserRole = token.PAUSER_ROLE();
         assertEq(token.getRoleAdmin(pauserRole), token.GUARDIAN_ROLE());
-        vm.startPrank(HYPERNATIVE);
+        vm.startPrank(c.safe);
         token.revokeRole(pauserRole, HYPERNATIVE);
         fresh.revokeRole(pauserRole, HYPERNATIVE);
         vm.stopPrank();
@@ -168,13 +202,11 @@ contract L2MigrationForkTest is ForkBase {
                 endpoint.getConfig(address(fresh), sendLib, eid, 1),
                 endpoint.getConfig(c.oldAdapter, sendLib, eid, 1)
             );
-            for (uint16 t = 1; t <= 2; t++) {
-                assertEq(
-                    fresh.enforcedOptions(eid, t),
-                    EtherfiMintBurnOFTAdapter(c.oldAdapter).enforcedOptions(eid, t)
-                );
-            }
         }
+        _assertReceiveGas(address(fresh), c.lanes);
+        uint32[] memory upgraded = new uint32[](2);
+        (upgraded[0], upgraded[1]) = (ETH_EID, OP_EID);
+        _assertReceiveGas(c.oldAdapter, upgraded);
     }
 
     function _uln(

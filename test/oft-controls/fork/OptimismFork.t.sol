@@ -3,11 +3,10 @@ pragma solidity ^0.8.24;
 
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {OFTUpgradeable} from "src/OFT/OFTUpgradeable.sol";
-import {
-    IRateLimiter
-} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
+import {LaneReads} from "script/oft-controls/LaneReads.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
 /// @notice Optimism native OFT: Safe upgrade with initializeV2, state carry-over, bridge allowlist,
@@ -23,13 +22,13 @@ contract OptimismForkTest is ForkBase {
         bytes32[] memory slots = _loadSlots(OFT_ADDRESS);
         _assertNamespacesEmpty(OFT_ADDRESS);
         (address impl,) = deployer.deploy(c);
-        _decide(c, impl);
-        c.rateLimits = _limits(OP_EID, 100_000 ether);
+        c.implementation = impl;
         deal(OFT_ADDRESS, user, 1_000 ether);
         _assertUpgradeAloneBlocks(c, OFT_ADDRESS, ETH_EID);
-        assertGt(_executeAsSafe("upgrade", c), 0);
+        assertGt(_execute("upgrade", c), 0);
         assertEq(_snapshot(c.safe), before, "state changed across the upgrade");
-        uint32[] memory lanes = _peeredEids(OFT_ADDRESS);
+        uint32[] memory lanes = LaneReads.livePeers(OFT_ADDRESS);
+        _assertReceiveGas(OFT_ADDRESS, lanes);
         assertEq(lanes.length, 4, "Ethereum, Arbitrum, Base and Scroll");
         _assertLanesBridge(OFT_ADDRESS, lanes); // right after the upgrade batch
 
@@ -38,7 +37,8 @@ contract OptimismForkTest is ForkBase {
         assertEq(after_[9], slots[9], "ERC20 slot changed");
         assertEq(uint256(after_[0]), 2, "initialized version");
         assertTrue(oft.hasRole(bytes32(0), c.safe));
-        assertTrue(oft.hasRole(oft.PAUSER_ROLE(), HYPERNATIVE)); // granted by the guardian bundle
+        assertTrue(oft.hasRole(oft.PAUSER_ROLE(), HYPERNATIVE));
+        assertTrue(oft.hasRole(oft.PAUSER_ROLE(), c.safe), "second pauser");
         assertEq(oft.getRoleAdmin(oft.PAUSER_ROLE()), oft.GUARDIAN_ROLE());
 
         uint256 balance = oft.balanceOf(user);
@@ -51,25 +51,24 @@ contract OptimismForkTest is ForkBase {
     function test_fork_optimism_migrationFreezeAndSwitch() public {
         if (!_fork("OP_RPC", OP_EID)) return;
         ChainInputs memory c = _config("optimism");
-        (address impl,) = deployer.deploy(c);
-        _decide(c, impl);
-        c.rateLimits = _limits(OP_EID, 100_000 ether);
-        _executeAsSafe("upgrade", c);
+        (c.implementation,) = deployer.deploy(c);
+        _execute("upgrade", c);
+        vm.expectRevert(bytes("config: newAdapter not set for chain 30110"));
+        batch.build("freeze", c);
         c.newAdapters[0] = makeAddr("newArbitrumAdapter");
         c.newAdapters[1] = makeAddr("newBaseAdapter");
-        assertGt(_executeAsSafe("freeze", c), 0);
+        assertEq(_execute("freeze", c), 2);
         deal(OFT_ADDRESS, user, 10 ether);
-        _expectSendRevert(
-            OFT_ADDRESS,
-            BASE_EID,
-            1 ether,
-            abi.encodeWithSelector(IRateLimiter.RateLimitExceeded.selector, 0, 1 ether)
-        );
+        bytes memory closed = abi.encodeWithSelector(Errors.LZ_NotImplemented.selector);
+        _expectSendRevert(OFT_ADDRESS, BASE_EID, 1 ether, closed);
+        _expectSendRevert(OFT_ADDRESS, BASE_EID, 0, closed);
+        _assertNothingLeft("upgrade", c);
         _receive(OFT_ADDRESS, BASE_EID, user, 1 ether);
-        assertGt(_executeAsSafe("switch", c), 0);
+        assertEq(_execute("switch", c), 4);
         assertEq(oft.peers(BASE_EID), bytes32(uint256(uint160(c.newAdapters[1]))));
-        assertEq(oft.rateLimits(BASE_EID).outboundLimit, 100_000 ether, "limit not restored");
+        _assertNothingLeft("freeze", c);
         _send(OFT_ADDRESS, BASE_EID, 1 ether);
+        _send(OFT_ADDRESS, ARB_EID, 1 ether);
     }
 
     function _exerciseControls(
@@ -101,9 +100,18 @@ contract OptimismForkTest is ForkBase {
         vm.prank(c.safe);
         oft.setLanePaused(ARB_EID, false);
 
-        // F11: the guardian revokes the pauser with the standard revokeRole.
-        bytes32 pauserRole = oft.PAUSER_ROLE();
+        // Lane 0 is the whole-bridge pause: Optimism has no separate one.
         vm.prank(HYPERNATIVE);
+        oft.setLanePaused(0, true);
+        bytes memory paused = abi.encodeWithSelector(LanePause.LanePaused.selector, 0);
+        _expectSendRevert(OFT_ADDRESS, ETH_EID, 1 ether, paused);
+        _expectReceiveRevert(OFT_ADDRESS, BASE_EID, user, 1 ether, paused);
+        vm.prank(c.safe);
+        oft.setLanePaused(0, false);
+
+        // F11: the guardian, which is the Safe, revokes the pauser with the standard revokeRole.
+        bytes32 pauserRole = oft.PAUSER_ROLE();
+        vm.prank(c.safe);
         oft.revokeRole(pauserRole, HYPERNATIVE);
         assertFalse(oft.hasRole(pauserRole, HYPERNATIVE));
     }
@@ -141,8 +149,8 @@ contract OptimismForkTest is ForkBase {
                     oft.peers(BASE_EID),
                     oft.peers(SCROLL_EID)
                 ],
-                oft.enforcedOptions(ETH_EID, 1),
-                oft.enforcedOptions(BASE_EID, 2)
+                oft.enforcedOptions(SCROLL_EID, 1),
+                oft.enforcedOptions(SCROLL_EID, 2)
             )
         );
     }

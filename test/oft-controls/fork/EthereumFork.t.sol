@@ -10,8 +10,10 @@ import {EtherfiOFTAdapterUpgradeable} from "src/OFT/EtherfiOFTAdapterUpgradeable
 import {
     IRateLimiter
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
+import {Errors} from "@layerzerolabs/lz-evm-protocol-v2/contracts/libs/Errors.sol";
 import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ChainInputs, LaneLimit} from "script/oft-controls/ControlsConfig.sol";
+import {LaneReads} from "script/oft-controls/LaneReads.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
 /// @notice Ethereum lockbox: Safe upgrade, state carry-over, every control against the live
@@ -28,33 +30,50 @@ contract EthereumForkTest is ForkBase {
         _exercisePauses(c);
         _exerciseAllowlistAndLimits(c);
         _exerciseChannelOps(c);
-        // F11: the guardian revokes a pauser with the standard revokeRole.
+        // F11: the guardian, which is the Safe, revokes a pauser with the standard revokeRole.
         bytes32 pauserRole = lockbox.PAUSER_ROLE();
-        vm.prank(HYPERNATIVE);
+        vm.prank(c.safe);
         lockbox.revokeRole(pauserRole, HYPERNATIVE);
         assertFalse(lockbox.hasRole(pauserRole, HYPERNATIVE));
     }
 
     function test_fork_ethereum_migrationFreezeAndSwitch() public {
         if (!_fork("MAINNET_RPC_URL", ETH_EID)) return;
-        ChainInputs memory c = _upgrade();
+        ChainInputs memory c = _config("ethereum");
+        (c.implementation,) = deployer.deploy(c);
         c.newAdapters[0] = newArb;
         c.newAdapters[1] = newBase;
-        assertGt(_executeAsSafe("freeze", c), 0);
-        bytes memory closed = _rateLimitExceeded(0, 1 ether);
+        vm.expectRevert(bytes("the upgrade phase still has calls to execute"));
+        batch.build("freeze", c);
+        _execute("upgrade", c);
+        vm.expectRevert(bytes("lane still sends, run the freeze phase first: 30110"));
+        batch.build("switch", c);
+
+        assertEq(_execute("freeze", c), 2);
+        bytes memory closed = abi.encodeWithSelector(Errors.LZ_NotImplemented.selector);
         _fundUser(10 ether);
         _expectSendRevert(OFT_ADDRESS, ARB_EID, 1 ether, closed);
         _expectSendRevert(OFT_ADDRESS, BASE_EID, 1 ether, closed);
+        _expectSendRevert(OFT_ADDRESS, ARB_EID, 0, closed); // an empty message does not pass either
         _send(OFT_ADDRESS, OP_EID, 1 ether);
-        // in-flight messages from the old adapter still land
-        _receive(OFT_ADDRESS, ARB_EID, user, 1 ether);
+        _assertNothingLeft("upgrade", c); // a repeat does not reopen the frozen lanes
+        _expectSendRevert(OFT_ADDRESS, ARB_EID, 1 ether, closed);
 
-        assertGt(_executeAsSafe("switch", c), 0);
+        // A message from the old adapter that is verified but not executed holds the switch back.
+        (Origin memory origin, bytes32 guid, bytes memory message) =
+            _verify(OFT_ADDRESS, ARB_EID, user, 1 ether);
+        vm.expectRevert(bytes("messages are verified but not executed from 30110"));
+        batch.build("switch", c);
+        endpoint.lzReceive(origin, OFT_ADDRESS, guid, message, "");
+
+        assertEq(_execute("switch", c), 4);
         assertEq(lockbox.peers(ARB_EID), bytes32(uint256(uint160(newArb))));
         assertEq(lockbox.peers(BASE_EID), bytes32(uint256(uint160(newBase))));
-        assertEq(lockbox.rateLimits(ARB_EID).outboundLimit, 100_000 ether);
-        assertEq(lockbox.rateLimits(BASE_EID).outboundWindow, 4 hours);
+        _assertNothingLeft("upgrade", c);
+        _assertNothingLeft("freeze", c); // a repeat does not close the switched lanes
         _send(OFT_ADDRESS, ARB_EID, 1 ether);
+        _send(OFT_ADDRESS, BASE_EID, 1 ether);
+        _receive(OFT_ADDRESS, ARB_EID, user, 1 ether);
     }
 
     function _upgrade() private returns (ChainInputs memory c) {
@@ -63,12 +82,11 @@ contract EthereumForkTest is ForkBase {
         bytes32[] memory slots = _loadSlots(OFT_ADDRESS);
         _assertNamespacesEmpty(OFT_ADDRESS);
         (address impl,) = deployer.deploy(c);
-        _decide(c, impl);
-        c.rateLimits = _limits(ETH_EID, 100_000 ether);
+        c.implementation = impl;
         _fundUser(10 ether);
         _assertUpgradeAloneBlocks(c, OFT_ADDRESS, ARB_EID);
         _assertMissingLimitRejected(c);
-        assertGt(_executeAsSafe("upgrade", c), 0);
+        assertGt(_execute("upgrade", c), 0);
         assertEq(address(uint160(uint256(vm.load(OFT_ADDRESS, IMPLEMENTATION_SLOT)))), impl);
         assertEq(_snapshot(), before, "state changed across the upgrade");
         bytes32[] memory after_ = _loadSlots(OFT_ADDRESS);
@@ -78,9 +96,11 @@ contract EthereumForkTest is ForkBase {
         }
         assertEq(uint256(lockbox.allowlistMode()), uint256(IAllowlist.AllowlistMode.Blacklist));
         assertEq(lockbox.creditRedirectConfig().escrow, c.safe);
-        assertTrue(lockbox.hasRole(lockbox.GUARDIAN_ROLE(), HYPERNATIVE));
+        assertTrue(lockbox.hasRole(lockbox.GUARDIAN_ROLE(), c.safe));
         assertEq(lockbox.getRoleAdmin(lockbox.PAUSER_ROLE()), lockbox.GUARDIAN_ROLE());
-        uint32[] memory lanes = _peeredEids(OFT_ADDRESS);
+        assertTrue(lockbox.hasRole(lockbox.PAUSER_ROLE(), c.safe), "second pauser");
+        uint32[] memory lanes = LaneReads.livePeers(OFT_ADDRESS);
+        _assertReceiveGas(OFT_ADDRESS, lanes);
         assertEq(lanes.length, 4, "Arbitrum, Optimism, Base and Scroll");
         _assertLanesBridge(OFT_ADDRESS, lanes); // right after the upgrade batch
         assertEq(lockbox.rateLimits(AGGREGATE_INBOUND_ID).inboundLimit, 150_000 ether);
@@ -174,7 +194,7 @@ contract EthereumForkTest is ForkBase {
             endpoint.inboundPayloadHash(OFT_ADDRESS, ARB_EID, peer, p[2].origin.nonce), bytes32(0)
         );
 
-        vm.prank(HYPERNATIVE);
+        vm.prank(c.safe);
         lockbox.nilify(ARB_EID, peer, p[3].origin.nonce, p[3].hash);
         assertEq(
             endpoint.inboundPayloadHash(OFT_ADDRESS, ARB_EID, peer, p[3].origin.nonce),
@@ -209,8 +229,8 @@ contract EthereumForkTest is ForkBase {
                     lockbox.peers(BASE_EID),
                     lockbox.peers(SCROLL_EID)
                 ],
-                lockbox.enforcedOptions(ARB_EID, 1),
-                lockbox.enforcedOptions(OP_EID, 2),
+                lockbox.enforcedOptions(SCROLL_EID, 1),
+                lockbox.enforcedOptions(SCROLL_EID, 2),
                 lockbox.paused()
             )
         );
@@ -238,7 +258,7 @@ contract EthereumForkTest is ForkBase {
             if (full[i].id != SCROLL_EID) partial_[n++] = full[i];
         }
         c.rateLimits = partial_;
-        vm.expectRevert(bytes("config.json has no rate limit for id 30214"));
+        vm.expectRevert(bytes("config.json has no rate limit on ethereum for id 30214"));
         batch.build("upgrade", c);
         c.rateLimits = full;
     }

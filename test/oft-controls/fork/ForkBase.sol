@@ -15,8 +15,10 @@ import {
 import {
     IRateLimiter
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
-import {ChainInputs, LaneLimit, RoleHolders} from "script/oft-controls/ControlsConfig.sol";
+import {BatchBase} from "script/oft-controls/BatchBase.sol";
+import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {DeployControls} from "script/oft-controls/DeployControls.s.sol";
+import {LaneReads} from "script/oft-controls/LaneReads.sol";
 import {UpgradeBatch} from "script/oft-controls/UpgradeBatch.s.sol";
 
 interface IDelegates {
@@ -26,8 +28,12 @@ interface IDelegates {
 }
 
 /// @notice Shared fork-test plumbing. Each test forks one chain at its latest block, deploys with
-/// DeployControls, builds the Safe batch with UpgradeBatch from live state and executes every call
-/// as the chain Safe. Tests skip when the chain's RPC env var is not set.
+/// DeployControls, builds the Safe batch with UpgradeBatch from live state and executes every call as
+/// the account that signs it. Deliveries get only the gas the source chain pays for, and isolation
+/// makes each one start from cold storage. Tests skip when the chain's RPC env var is not set.
+/// Limits and roles come from config.test.json. Nothing is written to the output folder.
+/// forge-config: default.isolate = true
+/// forge-config: ci.isolate = true
 abstract contract ForkBase is Test {
     address internal constant ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c;
     address internal constant HYPERNATIVE = 0x9AF1298993DC1f397973C62A5D47a284CF76844D;
@@ -38,6 +44,7 @@ abstract contract ForkBase is Test {
     uint32 internal constant BASE_EID = 30184;
     uint32 internal constant SCROLL_EID = 30214;
     uint256 internal constant SD_UNIT = 1e12;
+    uint256 internal constant RECEIVE_GAS = 280_000; // what the upgrade batch enforces
 
     uint256 internal constant AGGREGATE_INBOUND_ID = 1 << 32;
 
@@ -65,6 +72,7 @@ abstract contract ForkBase is Test {
     ILayerZeroEndpointV2 internal endpoint = ILayerZeroEndpointV2(ENDPOINT);
     DeployControls internal deployer;
     UpgradeBatch internal batch;
+    ExecutorMock internal executor;
     address internal user = makeAddr("user");
     uint256 private guidCounter;
 
@@ -83,71 +91,47 @@ abstract contract ForkBase is Test {
         emit log_named_uint("fork block", block.number);
         deployer = new DeployControls();
         batch = new UpgradeBatch();
+        executor = new ExecutorMock();
         return true;
     }
 
     function _config(
         string memory name
     ) internal view returns (ChainInputs memory) {
-        return batch.loadChain(vm.readFile("script/oft-controls/config.json"), name);
+        return batch.loadChain(vm.readFile("test/oft-controls/config.test.json"), name);
     }
 
-    /// @dev The decisions the committed config leaves empty, filled with test values.
-    function _decide(
-        ChainInputs memory c,
-        address impl
-    ) internal pure {
-        c.implementation = impl;
-        c.escrow = c.safe;
-        c.allowlistMode = 1;
-        c.roles = RoleHolders({
-            pauser: HYPERNATIVE,
-            unpauser: c.safe,
-            blacklister: c.safe,
-            whitelister: c.safe,
-            messageOperator: c.safe,
-            nilifier: HYPERNATIVE,
-            guardian: HYPERNATIVE
-        });
-    }
-
-    /// @dev One config per ETHFI peer EID other than `self` (Scroll included), plus the aggregate id
-    ///      on Ethereum. `limit` applies to both directions over 4 hours.
-    function _limits(
-        uint32 self,
-        uint96 limit
-    ) internal pure returns (LaneLimit[] memory l) {
-        uint32[5] memory eids = [ETH_EID, ARB_EID, OP_EID, BASE_EID, SCROLL_EID];
-        l = new LaneLimit[](self == ETH_EID ? 5 : 4);
-        uint256 n;
-        for (uint256 i = 0; i < eids.length; i++) {
-            if (eids[i] == self) continue;
-            l[n++] = LaneLimit(eids[i], limit, limit, 4 hours, 4 hours);
-        }
-        if (self == ETH_EID) l[n] = LaneLimit(AGGREGATE_INBOUND_ID, 0, 3 * limit / 2, 0, 4 hours);
-    }
-
-    /// @dev Executes every call as the Safe, PAUSER_ROLE grants as the guardian, then checks the
-    ///      builder has nothing left to emit.
-    function _executeAsSafe(
+    /// @dev Executes every call as the account that signs it, then checks the builder has nothing left
+    ///      to emit.
+    function _execute(
         string memory phase,
         ChainInputs memory c
     ) internal returns (uint256 count) {
-        UpgradeBatch.Call[] memory calls = batch.build(phase, c);
+        BatchBase.Call[] memory calls = batch.build(phase, c);
         count = calls.length;
-        for (uint256 i = 0; i < calls.length; i++) {
-            vm.prank(calls[i].asGuardian ? c.roles.guardian : c.safe);
-            (bool ok, bytes memory ret) = calls[i].target.call(calls[i].data);
-            if (!ok) {
-                emit log_named_string("failed call", calls[i].note);
-                assembly ("memory-safe") {
-                    revert(add(ret, 32), mload(ret))
-                }
-            }
+        batch.simulate(calls);
+        _assertNothingLeft(phase, c);
+    }
+
+    function _assertNothingLeft(
+        string memory phase,
+        ChainInputs memory c
+    ) internal {
+        assertEq(batch.build(phase, c).length, 0, string.concat(phase, ": still has calls"));
+    }
+
+    /// @dev Both message types on every lane in `eids` pay for RECEIVE_GAS on the destination.
+    function _assertReceiveGas(
+        address app,
+        uint32[] memory eids
+    ) internal view {
+        bytes memory option =
+            abi.encodePacked(uint16(3), uint8(1), uint16(17), uint8(1), uint128(RECEIVE_GAS));
+        for (uint256 i = 0; i < eids.length; i++) {
+            if (eids[i] == SCROLL_EID) continue; // nothing on Scroll changes
+            assertEq(IOptions(app).enforcedOptions(eids[i], 1), option, "send option");
+            assertEq(IOptions(app).enforcedOptions(eids[i], 2), option, "compose option");
         }
-        assertEq(
-            batch.build(phase, c).length, 0, string.concat(phase, ": second build is not empty")
-        );
     }
 
     /// @dev Upgrade alone, without the rate-limit configs from the same batch, stops `eid`: an
@@ -157,7 +141,7 @@ abstract contract ForkBase is Test {
         address app,
         uint32 eid
     ) internal {
-        UpgradeBatch.Call[] memory calls = batch.build("upgrade", c);
+        BatchBase.Call[] memory calls = batch.build("upgrade", c);
         assertEq(calls[0].note, "upgradeToAndCall");
         uint256 snapshot = vm.snapshot();
         vm.prank(c.safe);
@@ -187,21 +171,6 @@ abstract contract ForkBase is Test {
                 _send(app, eids[i], 1 ether);
             }
             _receive(app, eids[i], user, 1 ether);
-        }
-    }
-
-    function _peeredEids(
-        address app
-    ) internal view returns (uint32[] memory out) {
-        uint32[5] memory known = [ETH_EID, ARB_EID, OP_EID, BASE_EID, SCROLL_EID];
-        uint32[] memory tmp = new uint32[](5);
-        uint256 n;
-        for (uint256 i = 0; i < known.length; i++) {
-            if (IPeers(app).peers(known[i]) != bytes32(0)) tmp[n++] = known[i];
-        }
-        out = new uint32[](n);
-        for (uint256 i = 0; i < n; i++) {
-            out[i] = tmp[i];
         }
     }
 
@@ -294,7 +263,7 @@ abstract contract ForkBase is Test {
     ) internal {
         (Origin memory origin, bytes32 guid, bytes memory message) =
             _verify(app, srcEid, to, amountLD);
-        endpoint.lzReceive(origin, app, guid, message, "");
+        executor.deliver{gas: 2_000_000}(endpoint, origin, app, guid, message, RECEIVE_GAS);
     }
 
     function _expectReceiveRevert(
@@ -307,7 +276,7 @@ abstract contract ForkBase is Test {
         (Origin memory origin, bytes32 guid, bytes memory message) =
             _verify(app, srcEid, to, amountLD);
         vm.expectRevert(err);
-        endpoint.lzReceive(origin, app, guid, message, "");
+        executor.deliver{gas: 2_000_000}(endpoint, origin, app, guid, message, RECEIVE_GAS);
     }
 }
 
@@ -315,4 +284,25 @@ interface IPeers {
     function peers(
         uint32 eid
     ) external view returns (bytes32);
+}
+
+interface IOptions {
+    function enforcedOptions(
+        uint32 eid,
+        uint16 msgType
+    ) external view returns (bytes memory);
+}
+
+/// @dev Delivers as the LayerZero executor does: `lzReceive` gets a fixed amount of gas.
+contract ExecutorMock {
+    function deliver(
+        ILayerZeroEndpointV2 endpoint,
+        Origin calldata origin,
+        address app,
+        bytes32 guid,
+        bytes calldata message,
+        uint256 gasLimit
+    ) external {
+        endpoint.lzReceive{gas: gasLimit}(origin, app, guid, message, "");
+    }
 }
