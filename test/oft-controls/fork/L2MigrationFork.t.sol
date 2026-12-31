@@ -61,6 +61,7 @@ contract L2MigrationForkTest is ForkBase {
         assertEq(token.minter(), c.oldAdapter, "minter moved before the switch");
 
         _freezeAndSwitch(c);
+        _assertCutOff(c, address(fresh), ETH_EID);
         _exerciseNewAdapter(c);
     }
 

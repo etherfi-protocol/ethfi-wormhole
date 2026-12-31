@@ -17,7 +17,9 @@ import {
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IRateLimiter.sol";
 import {BatchBase} from "script/oft-controls/BatchBase.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
+import {CutOffChain} from "script/oft-controls/CutOffChain.s.sol";
 import {DeployControls} from "script/oft-controls/DeployControls.s.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {LaneReads} from "script/oft-controls/LaneReads.sol";
 import {UpgradeBatch} from "script/oft-controls/UpgradeBatch.s.sol";
 
@@ -118,6 +120,28 @@ abstract contract ForkBase is Test {
         ChainInputs memory c
     ) internal {
         assertEq(batch.build(phase, c).length, 0, string.concat(phase, ": still has calls"));
+    }
+
+    /// @dev Runs CutOffChain for `eid` on the live lane of `app`, applies one pause call and checks the
+    ///      lane is closed. Runs on a snapshot and rolls it back.
+    function _assertCutOff(
+        ChainInputs memory c,
+        address app,
+        uint32 eid
+    ) internal {
+        uint256 snapshot = vm.snapshot();
+        CutOffChain.Plan memory p = new CutOffChain().plan(c, eid);
+        assertTrue(p.upgraded);
+        assertEq(p.lanes, 1);
+        assertEq(p.pause.length, 2, "Hypernative and the Safe");
+        assertEq(p.libraries.length, 2);
+        vm.prank(p.pause[0].from);
+        (bool ok,) = p.pause[0].target.call(p.pause[0].data);
+        assertTrue(ok);
+        _expectSendRevert(
+            app, eid, 1 ether, abi.encodeWithSelector(LanePause.LanePaused.selector, eid)
+        );
+        vm.revertTo(snapshot);
     }
 
     /// @dev Both message types on every lane in `eids` pay for RECEIVE_GAS on the destination.

@@ -30,6 +30,7 @@ contract EthereumForkTest is ForkBase {
         _exercisePauses(c);
         _exerciseAllowlistAndLimits(c);
         _exerciseChannelOps(c);
+        _assertCutOff(c, OFT_ADDRESS, ARB_EID);
         // F11: the guardian, which is the Safe, revokes a pauser with the standard revokeRole.
         bytes32 pauserRole = lockbox.PAUSER_ROLE();
         vm.prank(c.safe);
