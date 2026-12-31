@@ -71,6 +71,8 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused returns (uint256 amountReceivedLD) {
+        // A transfer to address zero reverts, which would leave the message stuck in the endpoint.
+        if (_to == address(0)) _to = address(0xdead);
         _inflow(AGGREGATE_INBOUND_ID, _to, _amountLD);
         return super._credit(_checkInbound(_srcEid, _to, _amountLD), _amountLD, _srcEid);
     }

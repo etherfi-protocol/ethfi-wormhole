@@ -80,6 +80,13 @@ contract LockboxControlsTest is ControlsTestBase {
         assertEq(uint256(lockbox.allowlistMode()), uint256(IAllowlist.AllowlistMode.Open));
     }
 
+    function test_receive_zeroRecipientGoesToDeadAddress() public {
+        uint256 locked = token.balanceOf(app);
+        _receive(app, REMOTE_EID, remotePeer, address(0), 5 ether);
+        assertEq(token.balanceOf(address(0xdead)), 5 ether);
+        assertEq(token.balanceOf(app), locked - 5 ether);
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Global pause (existing OZ Pausable) and F2 lane pause
     // ---------------------------------------------------------------------------------------------
