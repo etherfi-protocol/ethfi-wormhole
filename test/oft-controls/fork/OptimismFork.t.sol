@@ -10,9 +10,9 @@ import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ChainInputs} from "script/oft-controls/ControlsConfig.sol";
 import {ForkBase, IDelegates} from "test/oft-controls/fork/ForkBase.sol";
 
-/// @notice Optimism native OFT: Safe upgrade with initializeV2, state carry-over, token-level
-///         allowlist and recoverFunds, lane controls and the migration phases against the live
-///         endpoint.
+/// @notice Optimism native OFT: Safe upgrade with initializeV2, state carry-over, bridge allowlist,
+///         lane controls and the migration phases against the live endpoint. The allowlist applies to
+///         bridging only: transfers on Optimism are not checked.
 contract OptimismForkTest is ForkBase {
     OFTUpgradeable internal oft = OFTUpgradeable(OFT_ADDRESS);
 

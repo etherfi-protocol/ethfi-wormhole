@@ -19,7 +19,7 @@ import {LanePause} from "src/OFT/controls/LanePause.sol";
 /// @title OFTControls
 /// @notice Wires the LayerZero 4.0.27 allowlist, credit-redirect and rate-limiter modules into an ETHFI
 /// OApp behind the contract's own OpenZeppelin roles, plus the shared LanePause module and role-gated
-/// pass-throughs to the endpoint's skip, clear, nilify and burn.
+/// pass-throughs to the endpoint's clear, nilify and burn.
 /// @dev Rate limits use the peer EID as the id. An id with no config is closed, so the upgrade batch sets
 /// every peered lane in the same transaction as the upgrade.
 abstract contract OFTControls is
@@ -37,7 +37,11 @@ abstract contract OFTControls is
     /// @notice Admin of PAUSER_ROLE, so it can revoke a compromised pauser with `revokeRole`.
     bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
 
+    /// @dev Lane id that pauses the whole bridge. No LayerZero endpoint has EID 0.
+    uint32 internal constant ALL_LANES = 0;
+
     error EscrowNotSet();
+    error InvalidEscrow();
     error GlobalStateNotSupported();
 
     constructor() RateLimiterBaseUpgradeable(0) {}
@@ -72,13 +76,17 @@ abstract contract OFTControls is
     }
 
     /// @notice Sets the escrow. `allowlist` must be nonzero with the escrow; this contract always checks
-    /// its own allowlist. The escrow cannot be cleared while the mode is not Open.
+    /// its own allowlist. The escrow cannot be cleared while the mode is not Open, and cannot be this
+    /// contract or the token it bridges.
     function setCreditRedirectConfig(
         CreditRedirectConfig calldata config
     ) external {
         _checkControlOwner();
         if (config.escrow == address(0) && allowlistMode() != AllowlistMode.Open) {
             revert EscrowNotSet();
+        }
+        if (config.escrow == address(this) || config.escrow == _controlToken()) {
+            revert InvalidEscrow();
         }
         _setCreditRedirectConfig(config);
     }
@@ -121,26 +129,19 @@ abstract contract OFTControls is
     }
 
     /// @notice Pauses sends to and receipts from one peer chain with PAUSER, unpauses with UNPAUSER.
+    /// `eid` 0 (ALL_LANES) stops every lane. A lane that is already in the requested state is left
+    /// alone, so one call of a prepared batch never reverts the others.
     function setLanePaused(
         uint32 eid,
         bool paused
     ) external {
         _checkControlRole(paused ? PAUSER_ROLE : UNPAUSER_ROLE);
-        _setLanePaused(eid, paused);
+        if (isLanePaused(eid) != paused) _setLanePaused(eid, paused);
     }
 
     // ---------------------------------------------------------------------------------------------
     // Custom: endpoint channel pass-throughs
     // ---------------------------------------------------------------------------------------------
-
-    function skip(
-        uint32 srcEid,
-        bytes32 sender,
-        uint64 nonce
-    ) external {
-        _checkControlRole(MESSAGE_OPERATOR_ROLE);
-        _controlEndpoint().skip(address(this), srcEid, sender, nonce);
-    }
 
     function clear(
         Origin calldata origin,
@@ -175,12 +176,13 @@ abstract contract OFTControls is
     // Hooks for the concrete _debit / _credit
     // ---------------------------------------------------------------------------------------------
 
+    /// @param amountLD The amount after dust removal, which is what leaves.
     function _checkOutbound(
         uint32 dstEid,
         address from,
         uint256 amountLD
     ) internal {
-        _requireLaneNotPaused(dstEid);
+        _requireNotPaused(dstEid);
         if (!isAllowlisted(from)) revert NotAllowlisted(from, allowlistMode());
         _outflow(dstEid, from, amountLD);
     }
@@ -191,9 +193,16 @@ abstract contract OFTControls is
         address to,
         uint256 amountLD
     ) internal returns (address) {
-        _requireLaneNotPaused(srcEid);
+        _requireNotPaused(srcEid);
         _inflow(srcEid, to, amountLD);
         return _redirectCredit(to, amountLD);
+    }
+
+    function _requireNotPaused(
+        uint32 eid
+    ) private view {
+        _requireLaneNotPaused(ALL_LANES);
+        _requireLaneNotPaused(eid);
     }
 
     /// @dev Credit redirect reads this contract's own allowlist, never an external one.
@@ -210,4 +219,6 @@ abstract contract OFTControls is
     ) internal view virtual;
 
     function _controlEndpoint() internal view virtual returns (ILayerZeroEndpointV2);
+
+    function _controlToken() internal view virtual returns (address);
 }

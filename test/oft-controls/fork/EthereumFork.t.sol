@@ -148,7 +148,7 @@ contract EthereumForkTest is ForkBase {
     }
 
     /// @dev Builds packet state with the live receive library: p0..p3 verified, p1 executed, so p0
-    ///      can be burnt; p2 cleared; p3 nilified; the next nonce skipped.
+    ///      can be burnt; p2 cleared; p3 nilified.
     function _exerciseChannelOps(
         ChainInputs memory c
     ) private {
@@ -182,11 +182,6 @@ contract EthereumForkTest is ForkBase {
         );
         vm.expectRevert();
         endpoint.lzReceive(p[3].origin, OFT_ADDRESS, p[3].guid, p[3].message, "");
-
-        uint64 next = endpoint.inboundNonce(OFT_ADDRESS, ARB_EID, peer) + 1;
-        vm.prank(c.safe);
-        lockbox.skip(ARB_EID, peer, next);
-        assertEq(endpoint.lazyInboundNonce(OFT_ADDRESS, ARB_EID, peer), next);
     }
 
     function _snapshot() private view returns (bytes32) {

@@ -13,7 +13,9 @@ import {
 import {EtherfiMintBurnOFTAdapter} from "src/OFT/EtherfiMintBurnOFTAdapter.sol";
 import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
 import {LanePause} from "src/OFT/controls/LanePause.sol";
+import {OFTControls} from "src/OFT/controls/OFTControls.sol";
 import {ControlsTestBase} from "test/oft-controls/ControlsTestBase.sol";
+import {PooledComposer} from "test/oft-controls/mocks/PooledComposer.sol";
 
 /// @notice Unit tests for an L2 chain: the new mint-burn adapter carries the controls; EthfiL2Token
 /// keeps its own pause on mint and burn and gets GUARDIAN_ROLE as PAUSER_ROLE's admin.
@@ -126,6 +128,26 @@ contract L2ControlsTest is ControlsTestBase {
             abi.encodeWithSelector(LanePause.LanePaused.selector, REMOTE_EID)
         );
         _send(app, alice, OTHER_EID, 1 ether);
+    }
+
+    function test_adapterSetLanePaused_zeroPausesEveryLane() public {
+        _checkAllLanesPause(app);
+    }
+
+    function test_adapterEscrow_rejectsOwnAddressAndToken() public {
+        address[2] memory bad = [app, address(token)];
+        for (uint256 i = 0; i < bad.length; i++) {
+            vm.expectRevert(OFTControls.InvalidEscrow.selector);
+            vm.prank(owner);
+            adapter.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, bad[i]));
+        }
+    }
+
+    function test_adapterRedirectedCompose_reportsZeroReceived() public {
+        PooledComposer composer = new PooledComposer(token);
+        vm.prank(alice);
+        token.transfer(address(composer), 50 ether);
+        _checkRedirectedCompose(app, token, composer);
     }
 
     function test_adapterBlacklist_blocksSendAndRedirectsMint() public {

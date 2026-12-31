@@ -17,7 +17,11 @@ import {
 import {
     ICreditRedirect
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
+import {OFTComposeMsgCodec} from "@layerzerolabs/oft-evm/contracts/libs/OFTComposeMsgCodec.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {OFTControls} from "src/OFT/controls/OFTControls.sol";
+import {LanePause} from "src/OFT/controls/LanePause.sol";
+import {PooledComposer} from "test/oft-controls/mocks/PooledComposer.sol";
 import {TestMessageLib} from "test/oft-controls/mocks/TestMessageLib.sol";
 
 /// @notice LayerZero's OpenZeppelin 5 copy of EndpointV2 with a flat-fee test library as the
@@ -50,8 +54,7 @@ abstract contract ControlsTestBase is Test {
     uint256 private guidCounter;
 
     function _deployEndpoint() internal {
-        // A realistic clock: PausableUntil's cooldown blocks a first pause in the first day after
-        // timestamp 0.
+        // A realistic clock, so the rate-limit windows start from a nonzero time.
         vm.warp(1_766_000_000);
         endpoint = new EndpointV2Mock(LOCAL_EID, address(this));
         msgLib = new TestMessageLib();
@@ -228,6 +231,62 @@ abstract contract ControlsTestBase is Test {
             _verify(app, srcEid, sender, to, amountLD);
         vm.expectRevert(revertData);
         endpoint.lzReceive(origin, app, guid, message, "");
+    }
+
+    /// @dev Pausing lane 0 stops sends and receipts on every lane, and unpausing it restores them.
+    function _checkAllLanesPause(
+        address app
+    ) internal {
+        vm.prank(pauser);
+        OFTControls(app).setLanePaused(0, true);
+        bytes memory err = abi.encodeWithSelector(LanePause.LanePaused.selector, 0);
+        _expectSendRevert(app, alice, REMOTE_EID, 1 ether, err);
+        _expectSendRevert(app, alice, OTHER_EID, 1 ether, err);
+        _expectReceiveRevert(app, REMOTE_EID, remotePeer, bob, 1 ether, err);
+        _expectReceiveRevert(app, OTHER_EID, otherPeer, bob, 1 ether, err);
+        vm.prank(unpauser);
+        OFTControls(app).setLanePaused(0, false);
+        _send(app, alice, REMOTE_EID, 1 ether);
+        _receive(app, OTHER_EID, otherPeer, bob, 1 ether);
+    }
+
+    /// @dev A composed credit to a blocked composer goes to the escrow. The composer is told it
+    ///      received 0, so it pays nothing out of the tokens it already holds.
+    function _checkRedirectedCompose(
+        address app,
+        IERC20 token,
+        PooledComposer composer
+    ) internal {
+        _setEscrow(app, escrowAddr);
+        vm.prank(owner);
+        OFTControls(app).setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        vm.prank(blacklister);
+        OFTControls(app).setBlacklisted(_allowlistParams(address(composer), true));
+        uint256 pool = token.balanceOf(address(composer));
+        assertGt(pool, 0, "composer holds a pool");
+
+        bytes memory inner = abi.encodePacked(remotePeer, abi.encode(stranger));
+        uint64 nonce = endpoint.inboundNonce(app, REMOTE_EID, remotePeer) + 1;
+        Origin memory origin = Origin(REMOTE_EID, remotePeer, nonce);
+        bytes32 guid = keccak256("composed");
+        bytes memory message = abi.encodePacked(
+            bytes32(uint256(uint160(address(composer)))), uint64(40 ether / SD_UNIT), inner
+        );
+        vm.prank(address(msgLib));
+        endpoint.verify(origin, app, keccak256(abi.encodePacked(guid, message)));
+        endpoint.lzReceive(origin, app, guid, message, "");
+        assertEq(token.balanceOf(escrowAddr), 40 ether, "credit not escrowed");
+
+        endpoint.lzCompose(
+            app,
+            address(composer),
+            guid,
+            0,
+            OFTComposeMsgCodec.encode(nonce, REMOTE_EID, 0, inner),
+            ""
+        );
+        assertEq(token.balanceOf(address(composer)), pool, "composer pool changed");
+        assertEq(token.balanceOf(stranger), 0);
     }
 
     function _unauthorized(

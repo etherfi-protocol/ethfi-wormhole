@@ -9,8 +9,9 @@ import {
     ICreditRedirect
 } from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/ICreditRedirect.sol";
 import {OFTUpgradeable} from "src/OFT/OFTUpgradeable.sol";
-import {LanePause} from "src/OFT/controls/LanePause.sol";
+import {OFTControls} from "src/OFT/controls/OFTControls.sol";
 import {ControlsTestBase} from "test/oft-controls/ControlsTestBase.sol";
+import {PooledComposer} from "test/oft-controls/mocks/PooledComposer.sol";
 
 /// @notice Unit tests for the native ETHFI OFT on Optimism: the version 2 initializer and the
 /// OFTControls hooks in _debit and _credit.
@@ -80,26 +81,8 @@ contract NativeOFTControlsTest is ControlsTestBase {
         assertEq(oft.balanceOf(bob), 0);
     }
 
-    function test_lanePause_everyLaneStopsTheBridge() public {
-        vm.startPrank(pauser);
-        oft.setLanePaused(REMOTE_EID, true);
-        oft.setLanePaused(OTHER_EID, true);
-        vm.stopPrank();
-        _expectSendRevert(
-            app,
-            alice,
-            OTHER_EID,
-            1 ether,
-            abi.encodeWithSelector(LanePause.LanePaused.selector, OTHER_EID)
-        );
-        _expectReceiveRevert(
-            app,
-            REMOTE_EID,
-            remotePeer,
-            bob,
-            1 ether,
-            abi.encodeWithSelector(LanePause.LanePaused.selector, REMOTE_EID)
-        );
+    function test_setLanePaused_zeroPausesEveryLane() public {
+        _checkAllLanesPause(app);
     }
 
     function test_rateLimits_applyInBothDirections() public {
@@ -112,10 +95,36 @@ contract NativeOFTControlsTest is ControlsTestBase {
     }
 
     function test_channelOps_wired() public {
-        uint64 next = endpoint.inboundNonce(app, REMOTE_EID, remotePeer) + 1;
+        (Origin memory origin, bytes32 guid, bytes memory message) =
+            _verify(app, REMOTE_EID, remotePeer, bob, 1 ether);
         vm.prank(operator);
-        oft.skip(REMOTE_EID, remotePeer, next);
-        assertEq(endpoint.lazyInboundNonce(app, REMOTE_EID, remotePeer), next);
+        oft.clear(origin, guid, message);
+        assertEq(endpoint.inboundPayloadHash(app, REMOTE_EID, remotePeer, origin.nonce), bytes32(0));
+    }
+
+    function test_redirectedCompose_reportsZeroReceived() public {
+        PooledComposer composer = new PooledComposer(oft);
+        vm.prank(alice);
+        oft.transfer(address(composer), 50 ether);
+        _checkRedirectedCompose(app, oft, composer);
+    }
+
+    function test_setCreditRedirectConfig_rejectsOwnAddress() public {
+        vm.expectRevert(OFTControls.InvalidEscrow.selector);
+        vm.prank(owner);
+        oft.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, app));
+    }
+
+    /// @dev The allowlist covers bridging only: a blocked holder can still transfer on Optimism.
+    function test_blacklist_leavesTransfersAlone() public {
+        _setEscrow(app, escrowAddr);
+        vm.prank(owner);
+        oft.setAllowlistMode(IAllowlist.AllowlistMode.Blacklist);
+        vm.prank(blacklister);
+        oft.setBlacklisted(_allowlistParams(alice, true));
+        vm.prank(alice);
+        oft.transfer(bob, 1 ether);
+        assertEq(oft.balanceOf(bob), 1 ether);
     }
 
     function test_guardianRevokesPauser() public {

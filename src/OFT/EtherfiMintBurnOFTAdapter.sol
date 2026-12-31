@@ -61,7 +61,7 @@ contract EtherfiMintBurnOFTAdapter is
         whenNotPaused
         returns (uint256 amountSentLD, uint256 amountReceivedLD)
     {
-        _checkOutbound(_dstEid, _from, _amountLD);
+        _checkOutbound(_dstEid, _from, _removeDust(_amountLD));
         return super._debit(_from, _amountLD, _minAmountLD, _dstEid);
     }
 
@@ -70,7 +70,10 @@ contract EtherfiMintBurnOFTAdapter is
         uint256 _amountLD,
         uint32 _srcEid
     ) internal virtual override whenNotPaused returns (uint256 amountReceivedLD) {
-        return super._credit(_checkInbound(_srcEid, _to, _amountLD), _amountLD, _srcEid);
+        address recipient = _checkInbound(_srcEid, _to, _amountLD);
+        amountReceivedLD = super._credit(recipient, _amountLD, _srcEid);
+        // A redirected credit counts as nothing received, so a compose message to `_to` carries 0.
+        if (recipient != _to) amountReceivedLD = 0;
     }
 
     function _checkControlOwner() internal view override {
@@ -85,5 +88,9 @@ contract EtherfiMintBurnOFTAdapter is
 
     function _controlEndpoint() internal view override returns (ILayerZeroEndpointV2) {
         return endpoint;
+    }
+
+    function _controlToken() internal view override returns (address) {
+        return address(innerToken);
     }
 }

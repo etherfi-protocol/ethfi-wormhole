@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {
     Origin
 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+import {MessagingFee, SendParam} from "@layerzerolabs/oft-evm/contracts/interfaces/IOFT.sol";
 import {IAllowlist} from "@layerzerolabs/utils-evm-contracts/contracts/interfaces/IAllowlist.sol";
 import {
     IRateLimiter
@@ -16,6 +17,7 @@ import {OFTControls} from "src/OFT/controls/OFTControls.sol";
 import {LanePause} from "src/OFT/controls/LanePause.sol";
 import {ERC20Mock} from "test/mocks/ERC20Mock.sol";
 import {ControlsTestBase} from "test/oft-controls/ControlsTestBase.sol";
+import {PooledComposer} from "test/oft-controls/mocks/PooledComposer.sol";
 
 /// @notice Unit tests for the Ethereum lockbox. The shared OFTControls wiring is tested here once.
 contract LockboxControlsTest is ControlsTestBase {
@@ -115,20 +117,34 @@ contract LockboxControlsTest is ControlsTestBase {
         _send(app, alice, REMOTE_EID, 1 ether);
     }
 
-    function test_setLanePaused_rolesAndIdempotence() public {
+    function test_setLanePaused_roles() public {
         vm.expectRevert(_unauthorized(stranger, lockbox.PAUSER_ROLE()));
         vm.prank(stranger);
-        lockbox.setLanePaused(REMOTE_EID, true);
-        vm.prank(pauser);
         lockbox.setLanePaused(REMOTE_EID, true);
         vm.expectRevert(_unauthorized(pauser, lockbox.UNPAUSER_ROLE()));
         vm.prank(pauser);
         lockbox.setLanePaused(REMOTE_EID, false);
-        vm.expectRevert(
-            abi.encodeWithSelector(LanePause.LanePauseUnchanged.selector, REMOTE_EID, true)
-        );
-        vm.prank(pauser);
+    }
+
+    function test_setLanePaused_repeatChangesNothing() public {
+        vm.startPrank(pauser);
         lockbox.setLanePaused(REMOTE_EID, true);
+        vm.recordLogs();
+        lockbox.setLanePaused(REMOTE_EID, true);
+        vm.stopPrank();
+        vm.prank(unpauser);
+        lockbox.setLanePaused(OTHER_EID, false);
+        assertEq(vm.getRecordedLogs().length, 0, "a repeat emits no event");
+        assertTrue(lockbox.isLanePaused(REMOTE_EID));
+        assertFalse(lockbox.isLanePaused(OTHER_EID));
+        // The role check runs first, also for a repeat.
+        vm.expectRevert(_unauthorized(stranger, lockbox.PAUSER_ROLE()));
+        vm.prank(stranger);
+        lockbox.setLanePaused(REMOTE_EID, true);
+    }
+
+    function test_setLanePaused_zeroPausesEveryLane() public {
+        _checkAllLanesPause(app);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -156,6 +172,21 @@ contract LockboxControlsTest is ControlsTestBase {
         vm.expectRevert(_ownableUnauthorized(stranger));
         vm.prank(stranger);
         lockbox.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, escrowAddr));
+    }
+
+    function test_setCreditRedirectConfig_rejectsOwnAddressAndToken() public {
+        address[2] memory bad = [app, address(token)];
+        for (uint256 i = 0; i < bad.length; i++) {
+            vm.expectRevert(OFTControls.InvalidEscrow.selector);
+            vm.prank(owner);
+            lockbox.setCreditRedirectConfig(ICreditRedirect.CreditRedirectConfig(app, bad[i]));
+        }
+    }
+
+    function test_redirectedCompose_reportsZeroReceived() public {
+        PooledComposer composer = new PooledComposer(token);
+        token.mint(address(composer), 100 ether);
+        _checkRedirectedCompose(app, token, composer);
     }
 
     function test_blacklist_blocksSenderAndRedirectsCredit() public {
@@ -234,6 +265,19 @@ contract LockboxControlsTest is ControlsTestBase {
         _send(app, alice, REMOTE_EID, 5 ether);
     }
 
+    /// @dev The dust below the shared decimals stays with the sender, so it does not use the limit.
+    function test_laneLimit_countsAmountWithoutDust() public {
+        _setLimit(app, REMOTE_EID, 10 ether, 10 ether, 1 hours);
+        SendParam memory param = _sendParam(REMOTE_EID, 10 ether + 1);
+        param.minAmountLD = 10 ether;
+        vm.deal(alice, 100);
+        vm.prank(alice);
+        lockbox.send{value: 100}(param, MessagingFee(100, 0), alice);
+        assertEq(token.balanceOf(alice), 990 ether);
+        (uint256 used,,,) = lockbox.getRateLimitUsages(REMOTE_EID);
+        assertEq(used, 10 ether);
+    }
+
     function test_laneLimit_inboundMessageStaysRetryable() public {
         _setLimit(app, REMOTE_EID, 10 ether, 10 ether, 1 hours);
         _receive(app, REMOTE_EID, remotePeer, bob, 10 ether);
@@ -305,15 +349,6 @@ contract LockboxControlsTest is ControlsTestBase {
     // ---------------------------------------------------------------------------------------------
     // F8 channel operations
     // ---------------------------------------------------------------------------------------------
-
-    function test_skip_operatorOnly() public {
-        vm.expectRevert(_unauthorized(nilifier, lockbox.MESSAGE_OPERATOR_ROLE()));
-        vm.prank(nilifier);
-        lockbox.skip(REMOTE_EID, remotePeer, 1);
-        vm.prank(operator);
-        lockbox.skip(REMOTE_EID, remotePeer, 1);
-        assertEq(endpoint.lazyInboundNonce(app, REMOTE_EID, remotePeer), 1);
-    }
 
     function test_clear_removesVerifiedPacket() public {
         (Origin memory origin, bytes32 guid, bytes memory message) =

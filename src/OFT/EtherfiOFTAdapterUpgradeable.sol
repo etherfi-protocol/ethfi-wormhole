@@ -57,7 +57,7 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         uint256 _minAmountLD,
         uint32 _dstEid
     ) internal virtual override whenNotPaused returns (uint256 amountSentLD, uint256 amountReceivedLD) {
-        _checkOutbound(_dstEid, _from, _amountLD);
+        _checkOutbound(_dstEid, _from, _removeDust(_amountLD));
         return super._debit(_from, _amountLD, _minAmountLD, _dstEid);
     }
 
@@ -74,7 +74,10 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
         // A transfer to address zero reverts, which would leave the message stuck in the endpoint.
         if (_to == address(0)) _to = address(0xdead);
         _inflow(AGGREGATE_INBOUND_ID, _to, _amountLD);
-        return super._credit(_checkInbound(_srcEid, _to, _amountLD), _amountLD, _srcEid);
+        address recipient = _checkInbound(_srcEid, _to, _amountLD);
+        amountReceivedLD = super._credit(recipient, _amountLD, _srcEid);
+        // A redirected credit counts as nothing received, so a compose message to `_to` carries 0.
+        if (recipient != _to) amountReceivedLD = 0;
     }
 
     /// @notice Pauses the bridge, preventing debit and credit operations
@@ -106,5 +109,9 @@ contract EtherfiOFTAdapterUpgradeable is OFTAdapterUpgradeable, UUPSUpgradeable,
 
     function _controlEndpoint() internal view override returns (ILayerZeroEndpointV2) {
         return endpoint;
+    }
+
+    function _controlToken() internal view override returns (address) {
+        return address(innerToken);
     }
 }
