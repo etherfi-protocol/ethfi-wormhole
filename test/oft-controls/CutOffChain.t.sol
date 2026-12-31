@@ -67,6 +67,25 @@ contract CutOffChainEthereumTest is BuilderTestBase {
         assertEq(cutOff.plan(c, ARB_EID).pause.length, 2);
     }
 
+    function test_plan_endsAnOpenGracePeriod() public {
+        address blocked = endpoint.blockedLibrary();
+        vm.startPrank(safe);
+        endpoint.setSendLibrary(c.oapp, ARB_EID, blocked);
+        endpoint.setReceiveLibrary(c.oapp, ARB_EID, blocked, 100); // blocked, with 100 blocks of grace
+        vm.stopPrank();
+        bytes32 peer = app.peers(ARB_EID);
+        _verify(c.oapp, ARB_EID, peer, bob, 1 ether); // the old library still verifies
+
+        CutOffChain.Plan memory p = cutOff.plan(c, ARB_EID); // applies step 2 to this chain state
+        assertEq(p.libraries.length, 1);
+        assertEq(
+            p.libraries[0].data,
+            abi.encodeCall(endpoint.setReceiveLibraryTimeout, (c.oapp, ARB_EID, address(msgLib), 0))
+        );
+        assertFalse(endpoint.isValidReceiveLibrary(c.oapp, ARB_EID, address(msgLib)));
+        assertEq(cutOff.plan(c, ARB_EID).libraries.length, 0);
+    }
+
     function test_plan_readsLanesFromTheChain() public {
         assertEq(cutOff.plan(c, 30332).lanes, 0, "no peer, no lane");
         vm.startPrank(safe);

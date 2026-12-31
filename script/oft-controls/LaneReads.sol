@@ -58,6 +58,17 @@ library LaneReads {
         return !isDefault && lib == blockedLibrary(endpoint);
     }
 
+    /// @notice The previous receive library while its grace period is open, else zero. The endpoint
+    ///         still accepts verifications from it, whatever the current receive library is.
+    function graceLibrary(
+        ILayerZeroEndpointV2 endpoint,
+        address app,
+        uint32 eid
+    ) internal view returns (address) {
+        (address lib, uint256 expiry) = endpoint.receiveLibraryTimeout(app, eid);
+        return expiry > block.number ? lib : address(0);
+    }
+
     function blockedLibrary(
         ILayerZeroEndpointV2 endpoint
     ) internal view returns (address) {

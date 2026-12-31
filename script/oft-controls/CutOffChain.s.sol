@@ -109,6 +109,10 @@ contract CutOffChain is BatchBase, ControlsConfig {
             ILayerZeroEndpointV2 ep = IControlsApp(apps[i]).endpoint();
             require(LaneReads.sendBlocked(ep, apps[i], eid), "send library is not blocked");
             require(LaneReads.receiveBlocked(ep, apps[i], eid), "receive library is not blocked");
+            require(
+                LaneReads.graceLibrary(ep, apps[i], eid) == address(0),
+                "the old receive library can still verify"
+            );
         }
     }
 
@@ -271,9 +275,18 @@ contract CutOffChain is BatchBase, ControlsConfig {
                 "setSendLibrary to blockedLibrary"
             );
         }
+        address grace = LaneReads.graceLibrary(ep, app, eid);
         if (LaneReads.receiveBlocked(ep, app, eid)) {
             console.log("Receive library already blocked: %s", app);
+            if (grace == address(0)) return;
+            _push(
+                c.safe,
+                address(ep),
+                abi.encodeCall(ep.setReceiveLibraryTimeout, (app, eid, grace, 0)),
+                "setReceiveLibraryTimeout: end the old library's grace period"
+            );
         } else {
+            // A grace period of 0 also ends one that is still open.
             _push(
                 c.safe,
                 address(ep),
