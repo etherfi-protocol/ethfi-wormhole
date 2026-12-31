@@ -12,3 +12,6 @@ docs/
 
 # Dotenv file
 .env
+
+# npm packages (LayerZero utils)
+node_modules/

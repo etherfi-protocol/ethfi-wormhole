@@ -1,0 +1,274 @@
+{
+  "_rateLimits": "Amounts are wei strings, windows are seconds as strings. Every lane needs all fields. Id 4294967296 on Ethereum is the aggregate inbound limit: its outbound fields are 0. Rules the builder enforces: an outbound limit is not above the inbound limit on the other chain, the aggregate is not below any inbound lane limit, the inbound limits from Scroll cover its whole supply, and a window is 1 second to 30 days.",
+  "_roles": "Every role takes a list of addresses, except guardian, which is one address.",
+  "chains": {
+    "ethereum": {
+      "chainId": 1,
+      "eid": 30101,
+      "rpcVar": "MAINNET_RPC_URL",
+      "safe": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
+      "oapp": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "implementation": "",
+      "escrow": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
+      "allowlistMode": "Blacklist",
+      "roles": {
+        "guardian": "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC",
+        "pauser": [
+          "0x9AF1298993DC1f397973C62A5D47a284CF76844D",
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ],
+        "unpauser": [
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ],
+        "blacklister": [
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ],
+        "whitelister": [
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ],
+        "messageOperator": [
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ],
+        "nilifier": [
+          "0x2aCA71020De61bb532008049e1Bd41E451aE8AdC"
+        ]
+      },
+      "rateLimits": [
+        {
+          "id": "30110",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30111",
+          "outboundLimit": "2500000000000000000000000",
+          "inboundLimit": "1500000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30184",
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30214",
+          "outboundLimit": "25000000000000000000000",
+          "inboundLimit": "25000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "4294967296",
+          "outboundLimit": "0",
+          "inboundLimit": "1750000000000000000000000",
+          "outboundWindow": "0",
+          "inboundWindow": "86400"
+        }
+      ]
+    },
+    "optimism": {
+      "chainId": 10,
+      "eid": 30111,
+      "rpcVar": "OP_RPC",
+      "safe": "0x764682c769CcB119349d92f1B63ee1c03d6AECFf",
+      "oapp": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "implementation": "",
+      "escrow": "0x764682c769CcB119349d92f1B63ee1c03d6AECFf",
+      "allowlistMode": "Blacklist",
+      "roles": {
+        "guardian": "0x764682c769CcB119349d92f1B63ee1c03d6AECFf",
+        "pauser": [
+          "0x9AF1298993DC1f397973C62A5D47a284CF76844D",
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ],
+        "unpauser": [
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ],
+        "blacklister": [
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ],
+        "whitelister": [
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ],
+        "messageOperator": [
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ],
+        "nilifier": [
+          "0x764682c769CcB119349d92f1B63ee1c03d6AECFf"
+        ]
+      },
+      "rateLimits": [
+        {
+          "id": "30101",
+          "outboundLimit": "1500000000000000000000000",
+          "inboundLimit": "2500000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30110",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30184",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30214",
+          "outboundLimit": "25000000000000000000000",
+          "inboundLimit": "25000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        }
+      ]
+    },
+    "arbitrum": {
+      "chainId": 42161,
+      "eid": 30110,
+      "rpcVar": "ARBITRUM_RPC",
+      "safe": "0x0c6ca434756EeDF928a55EBeAf0019364B279732",
+      "token": "0x7189fb5B6504bbfF6a852B13B7B82a3c118fDc27",
+      "oldAdapter": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "newAdapter": "",
+      "implementation": "",
+      "escrow": "0x0c6ca434756EeDF928a55EBeAf0019364B279732",
+      "allowlistMode": "Blacklist",
+      "lanes": [
+        30101,
+        30111,
+        30184
+      ],
+      "roles": {
+        "guardian": "0x0c6ca434756EeDF928a55EBeAf0019364B279732",
+        "pauser": [
+          "0x9AF1298993DC1f397973C62A5D47a284CF76844D",
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ],
+        "unpauser": [
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ],
+        "blacklister": [
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ],
+        "whitelister": [
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ],
+        "messageOperator": [
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ],
+        "nilifier": [
+          "0x0c6ca434756EeDF928a55EBeAf0019364B279732"
+        ]
+      },
+      "rateLimits": [
+        {
+          "id": "30101",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30111",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30184",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        }
+      ]
+    },
+    "base": {
+      "chainId": 8453,
+      "eid": 30184,
+      "rpcVar": "BASE_RPC",
+      "safe": "0x7a00657a45420044bc526B90Ad667aFfaee0A868",
+      "token": "0x6C240DDA6b5c336DF09A4D011139beAAa1eA2Aa2",
+      "oldAdapter": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "newAdapter": "",
+      "implementation": "",
+      "escrow": "0x7a00657a45420044bc526B90Ad667aFfaee0A868",
+      "allowlistMode": "Blacklist",
+      "lanes": [
+        30101,
+        30111,
+        30110
+      ],
+      "roles": {
+        "guardian": "0x7a00657a45420044bc526B90Ad667aFfaee0A868",
+        "pauser": [
+          "0x9AF1298993DC1f397973C62A5D47a284CF76844D",
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ],
+        "unpauser": [
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ],
+        "blacklister": [
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ],
+        "whitelister": [
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ],
+        "messageOperator": [
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ],
+        "nilifier": [
+          "0x7a00657a45420044bc526B90Ad667aFfaee0A868"
+        ]
+      },
+      "rateLimits": [
+        {
+          "id": "30101",
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "250000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30111",
+          "outboundLimit": "250000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        },
+        {
+          "id": "30110",
+          "outboundLimit": "100000000000000000000000",
+          "inboundLimit": "100000000000000000000000",
+          "outboundWindow": "86400",
+          "inboundWindow": "86400"
+        }
+      ]
+    },
+    "scroll": {
+      "chainId": 534352,
+      "eid": 30214,
+      "rpcVar": "SCROLL_RPC_URL",
+      "safe": "0x3cD08f51D0EA86ac93368DE31822117cd70CECA3",
+      "token": "0x056A5FA5da84ceb7f93d36e545C5905607D8bD81",
+      "oldAdapter": "0xe0080d2F853ecDdbd81A643dC10DA075Df26fD3f",
+      "roles": {
+        "pauser": [
+          "0x9AF1298993DC1f397973C62A5D47a284CF76844D"
+        ]
+      }
+    }
+  }
+}

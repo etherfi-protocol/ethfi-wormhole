@@ -1,8 +1,14 @@
 [profile.default]
   build_info = true
+  # Scripts compare deployed code with `type(X).creationCode`. Linking it dynamically can leave an old
+  # copy inside a script after a contract changes.
+  dynamic_test_linking = false
   evm_version = "cancun"
   extra_output = ["storageLayout"]
   ffi = true
+  # With isolation, local deployments inside a script fail on forks of OP Stack chains. Tests that need
+  # cold storage turn it on themselves.
+  isolate = false
   libs = ["lib"]
   optimizer = true
   optimizer_runs = 200
@@ -26,8 +32,37 @@
   line_length = 100
   multiline_func_header = "params_first"
   # wrap_comments = true
+  # Files that predate `forge fmt`. They are left as they are so that the audit diff shows only code
+  # changes. LanePause.sol stays byte-identical to the copies in the other OFT repos.
+  ignore = [
+    "script/CrossChainTransfer.s.sol",
+    "script/EthfiL2Deploy.s.sol",
+    "script/EthfiUpgrade.s.sol",
+    "script/PauseNttManagers.s.sol",
+    "script/SetMinterToOFT.s.sol",
+    "script/UpgradeNttAndTransfer.s.sol",
+    "script/utils/ContractCodeChecker.sol",
+    "script/utils/GnosisHelpers.sol",
+    "script/utils/ICreateX.sol",
+    "script/VerifyOPDeployment.s.sol",
+    "src/NTT/NttManagerUpgradeable.sol",
+    "src/OFT/controls/LanePause.sol",
+    "src/OFT/EtherfiOFTAdapterUpgradeable.sol",
+    "src/token/EthfiL2Token.sol",
+    "test/EtherfiOFTAdapterUpgradeable.t.sol",
+    "test/mocks/ERC20Mock.sol",
+    "test/mocks/SimpleEndpointMock.sol",
+    "test/NttManagerUpgradeable.t.sol",
+  ]
 
 [profile.production]
   via_ir = true
+
+# Builds and tests the OFT controls implementations and the mint-burn adapter as they are deployed:
+# via-IR with one optimizer run keeps every contract under 24,576 bytes. Same solc as the default.
+# Size check: FOUNDRY_PROFILE=oft-controls forge build --sizes src
+[profile.oft-controls]
+  via_ir = true
+  optimizer_runs = 1
 
   # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

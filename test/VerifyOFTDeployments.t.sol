@@ -1,58 +1,112 @@
 // SPDX-License-Identifier: MIT
-pragma solidity >=0.8.8 <0.9.0;
+pragma solidity ^0.8.24;
 
-import {Test, console} from "forge-std/Test.sol";
-import {ContractCodeChecker} from "../script/utils/ContractCodeChecker.sol";
-import {IMintableBurnable} from "@layerzerolabs/oft-evm/contracts/interfaces/IMintableBurnable.sol";
+import {EthfiL2Token} from "src/token/EthfiL2Token.sol";
+import {LiveFork} from "test/LiveFork.sol";
 
-import {ERC1967Proxy} from "openzeppelin-contracts/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {EtherfiOFTAdapterUpgradeable} from "../src/OFT/EtherfiOFTAdapterUpgradeable.sol";
-import {EtherfiMintBurnOFTAdapter} from "../src/OFT/EtherfiMintBurnOFTAdapter.sol";
-import {EthfiL2Token} from "../src/token/EthfiL2Token.sol";
-import {NttConstants} from "../utils/constants.sol";
+interface IOwnedOFT {
+    function owner() external view returns (address);
+    function token() external view returns (address);
+}
 
-contract VerifyOFTDeployments is ContractCodeChecker, Test, NttConstants {
-    address constant LZ_ENDPOINT = 0x1a44076050125825900e736c501f859c50fE728c;
-    address constant MAINNET_IMPL = 0xCc2b11A4Ff737F4A23f55d49eca7D9b03E502b9D;
-    address constant DEPLOYER = 0x5fd4b71C0e46FFb377EF6111459d0Fb1C968395e;
+interface IEndpointDelegates {
+    function delegates(
+        address oapp
+    ) external view returns (address);
+}
+
+/// @notice Checks that the ETHFI contracts running on each chain are the ones that were reviewed.
+/// @dev The live contracts are older than the source in this branch, so the test pins the hash of
+///      their runtime code. On 2026-12-30 that code was compared with a default-profile build of
+///      commit 9062db91: it is identical apart from immutable values and the compiler metadata.
+///      After an upgrade or a new deployment, update the addresses and hashes here.
+contract VerifyOFTDeployments is LiveFork {
+    bytes32 internal constant IMPLEMENTATION_SLOT =
+        0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+    address internal constant MAINNET_IMPL = 0xCc2b11A4Ff737F4A23f55d49eca7D9b03E502b9D;
+    address internal constant OP_IMPL = 0x4BfD4Aae08B132976DBde5C95BdEE739384CcfD1;
+
+    // Same code on Ethereum and Optimism: OpenZeppelin ERC1967Proxy.
+    bytes32 internal constant PROXY_HASH =
+        0x396da758bc40db6b33ba8e0c0eaa8f4cd6d9115b976804befeede2046898cec3;
+    bytes32 internal constant MAINNET_IMPL_HASH =
+        0x87f227ba254717af776f24d49fbcd815268f10f4eb56198bbb173303d4d8c4f2;
+    bytes32 internal constant OP_IMPL_HASH =
+        0x8e1f5007e1da6b20508e4ad5d58c22230bdab7faed3047173267797b2888781d;
+    // Same code on Arbitrum, Base and Scroll.
+    bytes32 internal constant L2_TOKEN_IMPL_HASH =
+        0x75be604f7ab2726c5060bb8f266266a698897dc1ac1e64d308ec7390360137b3;
+    // The adapter stores its token address in its code, so each chain has its own hash.
+    bytes32 internal constant ARB_ADAPTER_HASH =
+        0xec8495756d59eb0e77940efbb8ce3aeecab85560643b1eb90d502b836fac66bd;
+    bytes32 internal constant BASE_ADAPTER_HASH =
+        0x1c8aaf36d151b92fcfb6bcc30ce8454afe26c212860014876eed44f1d6bc5ecf;
+    bytes32 internal constant SCROLL_ADAPTER_HASH =
+        0x581a393d39ce0c376e451f94e29c8532700aee04db14dc43b79ac2e57baed2ed;
 
     function test_mainnet() public {
-        vm.createSelectFork("https://eth-mainnet.public.blastapi.io");
+        _forkMainnet();
+        _verifyProxy(OFT, MAINNET_IMPL, MAINNET_IMPL_HASH);
+        _verifyOFT(MAINNET_ETHFI, MAINNET_CONTRACT_CONTROLLER);
+    }
 
-        address localImpl = address(new EtherfiOFTAdapterUpgradeable(MAINNET_ETHFI, LZ_ENDPOINT));
-        console.log("Mainnet - verifying implementation at", MAINNET_IMPL);
-        verifyContractByteCodeMatch(MAINNET_IMPL, localImpl);
-
-        bytes memory initData = abi.encodeCall(EtherfiOFTAdapterUpgradeable.initialize, (DEPLOYER));
-        address localProxy = address(new ERC1967Proxy(localImpl, initData));
-        console.log("Mainnet - verifying proxy at", OFT);
-        verifyContractByteCodeMatch(OFT, localProxy);
+    function test_optimism() public {
+        _forkOptimism();
+        _verifyProxy(OFT, OP_IMPL, OP_IMPL_HASH);
+        _verifyOFT(OFT, OP_CONTRACT_CONTROLLER);
     }
 
     function test_arbitrum() public {
-        vm.createSelectFork("https://arb1.arbitrum.io/rpc");
-        _verifyL2("Arbitrum", ARB_ETHFI);
+        _forkArbitrum();
+        _verifyL2(ARB_ETHFI, ARB_CONTRACT_CONTROLLER, ARB_ADAPTER_HASH);
     }
 
     function test_base() public {
-        vm.createSelectFork("https://mainnet.base.org");
-        _verifyL2("Base", BASE_ETHFI);
+        _forkBase();
+        _verifyL2(BASE_ETHFI, BASE_CONTRACT_CONTROLLER, BASE_ADAPTER_HASH);
     }
 
     function test_scroll() public {
-        vm.createSelectFork("https://rpc.scroll.io");
-        _verifyL2("Scroll", SCROLL_ETHFI);
+        _forkScroll();
+        _verifyL2(SCROLL_ETHFI, SCROLL_CONTRACT_CONTROLLER, SCROLL_ADAPTER_HASH);
     }
 
-    function _verifyL2(string memory chain, address token) internal {
-        address localOFT = address(
-            new EtherfiMintBurnOFTAdapter(token, IMintableBurnable(token), LZ_ENDPOINT, DEPLOYER)
-        );
-        console.log(string.concat(chain, " - verifying OFT at"), OFT);
-        verifyContractByteCodeMatch(OFT, localOFT);
+    function _verifyL2(
+        address token,
+        address safe,
+        bytes32 adapterHash
+    ) private view {
+        assertEq(OFT.codehash, adapterHash, "adapter code");
+        _verifyOFT(token, safe);
+        assertEq(_implementation(token), L2_TOKEN_IMPL, "token implementation");
+        assertEq(L2_TOKEN_IMPL.codehash, L2_TOKEN_IMPL_HASH, "token implementation code");
+        assertEq(EthfiL2Token(token).owner(), safe, "token owner");
+        assertEq(EthfiL2Token(token).minter(), OFT, "minter");
+    }
 
-        address localTokenImpl = address(new EthfiL2Token());
-        console.log(string.concat(chain, " - verifying L2 token impl at"), L2_TOKEN_IMPL);
-        verifyContractByteCodeMatch(L2_TOKEN_IMPL, localTokenImpl);
+    function _verifyProxy(
+        address proxy,
+        address impl,
+        bytes32 implHash
+    ) private view {
+        assertEq(proxy.codehash, PROXY_HASH, "proxy code");
+        assertEq(_implementation(proxy), impl, "implementation");
+        assertEq(impl.codehash, implHash, "implementation code");
+    }
+
+    function _verifyOFT(
+        address token,
+        address safe
+    ) private view {
+        assertEq(IOwnedOFT(OFT).token(), token, "OFT token");
+        assertEq(IOwnedOFT(OFT).owner(), safe, "OFT owner");
+        assertEq(IEndpointDelegates(LZ_ENDPOINT).delegates(OFT), safe, "LayerZero delegate");
+    }
+
+    function _implementation(
+        address proxy
+    ) private view returns (address) {
+        return address(uint160(uint256(vm.load(proxy, IMPLEMENTATION_SLOT))));
     }
 }

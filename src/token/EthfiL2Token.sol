@@ -38,6 +38,9 @@ contract EthfiL2Token is
     /// @notice Role identifier for accounts that can unpause the token
     bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
 
+    /// @notice Admin of PAUSER_ROLE, so it can revoke a compromised pauser with `revokeRole`
+    bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
+
     // =============== Errors & Events ========================================================
 
     /// @notice Error when the caller is not the minter.
@@ -157,6 +160,12 @@ contract EthfiL2Token is
         __Pausable_init();
 
         _grantRole(DEFAULT_ADMIN_ROLE, owner());
+    }
+
+    /// @notice V3: GUARDIAN_ROLE becomes the admin of PAUSER_ROLE
+    /// @dev Call through upgradeToAndCall
+    function initializeV3() external reinitializer(3) {
+        _setRoleAdmin(PAUSER_ROLE, GUARDIAN_ROLE);
     }
 
     // =============== Pause Functions ========================================================
