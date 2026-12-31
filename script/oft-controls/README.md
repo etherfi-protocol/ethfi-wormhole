@@ -1,73 +1,161 @@
 # ETHFI OFT controls rollout
 
-These scripts move the ETHFI LayerZero OFTs on Ethereum, Optimism, Arbitrum and Base to the incident
-controls in `src/OFT/controls`. Scroll is not part of this rollout.
+These scripts move the ETHFI LayerZero contracts on Ethereum, Optimism, Arbitrum and Base to the
+incident controls in `src/OFT/controls`. An OFT is a token that LayerZero messages move between chains.
 
-The rollout does two things:
+The rollout does three things:
 
-- It upgrades the three UUPS proxies (the Ethereum lockbox, the Optimism OFT, and the Arbitrum and Base
-  `EthfiL2Token`) through their Safes.
-- It replaces the Arbitrum and Base `EtherfiMintBurnOFTAdapter`, which is not a proxy, with a new adapter
-  and makes the new adapter the token minter.
+- The chain Safes upgrade the Ethereum lockbox, the Optimism OFT, and the Arbitrum and Base
+  `EthfiL2Token`.
+- A new `EtherfiMintBurnOFTAdapter` replaces the old one on Arbitrum and on Base. The adapter is the
+  contract that mints and burns ETHFI for the bridge. It is not a proxy, so it cannot be upgraded.
+- The Scroll Safe closes the lanes from Scroll to Arbitrum and Base. The new adapters have no Scroll
+  lane.
+
+Terms used below:
+
+- Lane: the connection between two chains. An endpoint id (EID) names each chain, for example 30110 for
+  Arbitrum.
+- Freeze: the send library of a lane points at LayerZero's `BlockedMessageLib`, so every send reverts.
+  Messages already sent can still land.
+- Drained: every message sent into or out of the old adapters has executed on its destination.
 
 ## Prerequisites
 
-- RPC URLs in `MAINNET_RPC_URL`, `OP_RPC`, `ARBITRUM_RPC` and `BASE_RPC`.
-- `npm ci --ignore-scripts`, for the pinned LayerZero utils packages.
-- Decisions recorded in `config.json`. An empty role holder, escrow or allowlist mode is skipped and
-  logged, never guessed.
-- A rate-limit entry for every peered lane (Scroll included) and, on Ethereum, for the aggregate id
-  `4294967296`. LayerZero 4.0.27 closes an id with no config, so the upgrade phase refuses to build
-  without them and sets them in the same Safe batch as the upgrade. A window of `0` means no limit in
-  that direction.
+- RPC URLs in `MAINNET_RPC_URL`, `OP_RPC`, `ARBITRUM_RPC`, `BASE_RPC` and `SCROLL_RPC_URL`. The drain
+  check and the switch phase need all five.
+- `npm ci --ignore-scripts`, for the pinned LayerZero packages.
+- `export FOUNDRY_PROFILE=oft-controls` for every command in this file. Deploy and build the batches from
+  the same commit. The builder compares the deployed code with your local build and stops when they
+  differ.
+- `config.json` filled in, as the next section describes.
 
-Terms:
+## config.json
 
-- Freeze: no new message can enter or leave the old L2 adapters, but in-flight messages can still land.
-- Drained: every message sent to or from the old L2 adapters has executed on its destination.
+| Field | Rule the builder enforces |
+|---|---|
+| `roles` | Every role has at least one holder. |
+| `roles.guardian` | One address. It grants and revokes pausers. Only the chain Safe may also be a pauser or nilifier. |
+| `roles.messageOperator` | Each holder is a contract, such as a Safe. |
+| `escrow` | A contract on that chain, and not an ETHFI contract. Credits to a blocked address go there. |
+| `allowlistMode` | `Blacklist`. The list starts empty, so nobody is blocked at launch. |
+| `rateLimits` | One entry for each live lane, all fields filled. Windows are 1 second to 30 days. |
+| `lanes` | The lanes the new adapter serves: every live lane of the old one except Scroll. |
 
-## Steps
+Limits also have to agree across chains. An outbound limit may not be above the inbound limit on the
+other side, because the message would wait there until the Safe raises that limit. Scroll has no limits of
+its own, so nothing is compared for Scroll.
 
-1. Run the storage check: `script/oft-controls/check-storage-layout.sh`.
-2. On each chain, deploy with
-   `FOUNDRY_PROFILE=oft-controls TARGET_CHAIN=<chain> forge script script/oft-controls/DeployControls.s.sol --rpc-url <rpc>`.
-   Add `--broadcast` only for the real deployment.
-3. Copy `implementation` and, on Arbitrum and Base, `newAdapter` from
-   `output/oft-controls/<chain>-deployments.json` into `config.json`.
-4. On each chain, build the upgrade batch with
-   `PHASE=upgrade TARGET_CHAIN=<chain> forge script script/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>`.
-5. Propose and execute `output/oft-controls/<chain>-upgrade.json` from that chain's Safe. Do Ethereum and
-   Optimism before the freeze: the freeze uses the new rate-limit setter.
-6. If the builder wrote `output/oft-controls/<chain>-upgrade-guardian.json`, execute it from the
-   guardian. GUARDIAN_ROLE administers PAUSER_ROLE after the upgrade, so PAUSER_ROLE grants come from
-   the guardian, not the Safe.
-7. On each chain, build and execute the `freeze` batch the same way.
-8. Run `forge script script/oft-controls/CheckDrain.s.sol` until it reports every pathway drained.
-9. On each chain, build and execute the `switch` batch.
+On Ethereum, id `4294967296` is the aggregate limit: the most ETHFI that all lanes together can release
+in one window. It may not be below the inbound limit of any lane.
 
-Every batch is built from live state at the time it runs and contains only calls that change
-something. Run the builder again after a batch executes: it should report nothing to change.
+The aggregate limit counts releases only. ETHFI that users send back into the lockbox does not free any
+room, so users who bridge back and forth use it up. When it is full, releases on every lane wait. Set it
+well above the normal flow, alert on `getRateLimitUsages(4294967296)`, and retry waiting messages with
+`endpoint.lzReceive` once room returns.
 
-## Definition of done
+## Rollout
 
-- `UpgradeBatch` reports nothing to change for every phase on all four chains.
+Build every batch with this command. `<rpc>` is the RPC URL of `<chain>`:
+
+```
+PHASE=<phase> TARGET_CHAIN=<chain> forge script script/oft-controls/UpgradeBatch.s.sol --rpc-url <rpc>
+```
+
+The builder reads live state, simulates the batch from its real signer, and then writes
+`output/oft-controls/<chain>-<phase>.json` for the chain Safe. It deletes the files of an earlier run
+first, so a failed build leaves nothing to sign.
+
+1. Run `script/oft-controls/check-storage-layout.sh`.
+2. Deploy on Ethereum, Optimism, Arbitrum and Base with
+   `TARGET_CHAIN=<chain> forge script script/oft-controls/DeployControls.s.sol --rpc-url <rpc>`. Add
+   `--broadcast` for the real deployment only.
+3. Copy `implementation` and `newAdapter` from `output/oft-controls/<chain>-deployments.json` into
+   `config.json`. Fill in both new adapters before step 4: each chain's batch uses both addresses.
+4. Build the `upgrade` batch for all four chains.
+5. Execute the four `upgrade` batches in one sitting, Arbitrum and Base first. They raise the gas that a
+   source chain pays for delivery from 170,000 to 280,000. The upgraded contracts use more gas than the
+   old ones, so a message sent before its source chain has the new value can fail on arrival. Anyone can
+   retry it.
+6. If `config.json` names a guardian other than the Safe, the builder also writes
+   `<chain>-upgrade-guardian.json`. Execute it from the guardian.
+7. Build and execute the `scroll` batch with `TARGET_CHAIN=scroll`. It blocks sends from Scroll to
+   Arbitrum and Base. Do this before the freeze.
+8. Build and execute the `freeze` batch on all four chains.
+9. Run `forge script script/oft-controls/CheckDrain.s.sol` until it reports that every pathway is
+   drained. It reads every message ever sent on these lanes, which takes about five minutes.
+10. Build and execute the `switch` batch on Arbitrum and Base. It makes the new adapter the token's
+    minter. The builder runs the drain check first and refuses to build if a lane is open or a message
+    is waiting.
+11. Build and execute the `switch` batch on Ethereum and Optimism right after. It points the Arbitrum and
+    Base lanes at the new adapters and restores the send library in the same batch.
+12. Point every integration that sends from Arbitrum or Base at the new adapter address.
+
+You can build any phase again at any time. A phase that is complete reports nothing to change, and an
+earlier phase does not undo a later one.
+
+### Definition of done
+
+- `UpgradeBatch` reports nothing to change for `upgrade`, `freeze` and `switch` on all four chains, and for
+  `scroll` on Scroll.
 - `EthfiL2Token.minter()` on Arbitrum and Base is the new adapter.
-- The Ethereum lockbox and the Optimism OFT peer the new Arbitrum and Base adapters.
-- A test transfer in each direction lands.
+- The Ethereum lockbox and the Optimism OFT have the new adapters as peers.
+- A test transfer lands in each direction on each lane.
 
-## Scroll
+## What the controls cover
 
-The Scroll adapter still peers the old Arbitrum and Base adapters. After the switch, a Scroll to Arbitrum
-or Base message reaches an adapter that can no longer mint, so it cannot execute. Before the switch, the
-Scroll Safe should either block those pathways or repoint them at the new adapters.
+- `setLanePaused(eid, true)` stops sends and receipts on one lane. `setLanePaused(0, true)` stops every
+  lane of that contract. On Optimism it is the only whole-bridge pause.
+- The blacklist applies to bridging. A blocked address cannot send through the bridge, and a credit to it
+  goes to the escrow. It can still transfer ETHFI on the chain where it holds it.
+- Any one pauser can pause. Only an unpauser can lift the pause.
 
-## Blocking a pathway (runbook)
+## Incident runbook: cut one chain off
 
-The contracts have no pathway-block function. In an incident, the LayerZero delegate (the chain Safe)
-points the pathway at the endpoint's BlockedMessageLib:
+Use this when one chain, or the LayerZero setup on it, can no longer be trusted. You close the lane to
+that chain on every other chain.
 
-1. Read `blockedLibrary()` on the endpoint.
-2. From the Safe, call `endpoint.setSendLibrary(oapp, eid, blockedLibrary)` to stop sends, and
-   `endpoint.setReceiveLibrary(oapp, eid, blockedLibrary, 0)` to stop new verifications.
-3. Pause the lane with `setLanePaused(eid, true)`: packets that are already verified can still execute.
-4. To restore, set the pinned send and receive libraries back from the Safe.
+1. Build the transactions. `COMPROMISED_EID` is the endpoint id of the chain to cut off:
+
+   ```
+   COMPROMISED_EID=30110 script/oft-controls/cut-off-chain.sh
+   ```
+
+   The script reads live state, simulates each call and sends nothing. Read the summary at the end. It
+   exits with an error and names every chain that needs attention. Files are in
+   `output/oft-controls/cut-off-<eid>/`.
+2. Pause the lane on every chain. This comes first because one key can do it, and because it also stops
+   messages that LayerZero has already verified. Send `<chain>-1-pause-raw.json` from the pauser account,
+   or execute `<chain>-1-pause-safe.json` from the Safe. One of the two is enough. The script warns when
+   a pauser account has too little gas money.
+3. Block the LayerZero libraries on every chain. Execute `<chain>-2-block-libraries-safe.json` from each
+   Safe. New messages can then be neither sent nor verified, even after someone unpauses the lane.
+4. Run the script again. It should report every lane as already paused and every library as already
+   blocked.
+5. Later, if the chain is not coming back, call `setPeer(eid, 0x0)` on each contract from the Safe.
+
+To stop every lane at once, send the `setLanePaused(0, true)` call that the script prints for each
+contract.
+
+Before the rollout, the live contracts have no lane pause. The script then lists the chain as
+`not upgraded`, and step 2 is `pauseBridge()` on Ethereum or `pause()` on the L2 token. Both stop every
+lane on that chain. The Optimism contract has no pause before its upgrade, so step 3 is the only step
+there.
+
+This does not cover:
+
+- ETHFI that was already released or minted. Holders can still transfer it.
+- The contracts on the compromised chain. Pause those from that chain if you can.
+- Other tokens and other bridges.
+
+To undo, from the chain Safe:
+
+1. If you removed the peer, set it again with `setPeer`.
+2. Read the pinned libraries from a lane that stayed open: `endpoint.getSendLibrary(contract, openEid)` and
+   `endpoint.getReceiveLibrary(contract, openEid)`. All ETHFI lanes of one chain use the same pair.
+3. Set them on the closed lane with `endpoint.setSendLibrary(contract, eid, library)` and
+   `endpoint.setReceiveLibrary(contract, eid, library, 0)`. The verifier settings of the lane are still in
+   place.
+4. Call `setLanePaused(eid, false)`. Before the rollout, call `unpauseBridge()` on Ethereum or `unpause()`
+   on the L2 token instead.
+5. Retry messages that failed while the lane was paused, with `endpoint.lzReceive`.
