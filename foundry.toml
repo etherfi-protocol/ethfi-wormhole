@@ -29,10 +29,7 @@
   # Files that predate `forge fmt`. They are left as they are so that the audit diff shows only code
   # changes. LanePause.sol stays byte-identical to the copies in the other OFT repos.
   ignore = [
-    "script/ConfigurePeersForOP.s.sol",
     "script/CrossChainTransfer.s.sol",
-    "script/DeployOFT.s.sol",
-    "script/DeployOFTUpgradeable.s.sol",
     "script/EthfiL2Deploy.s.sol",
     "script/EthfiUpgrade.s.sol",
     "script/PauseNttManagers.s.sol",
